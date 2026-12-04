@@ -214,15 +214,15 @@ def _execute_morning_command(chat_id: str, force: bool = False):
     except Exception as e:
         send_telegram_message(f"❌ Error during morning prediction: {e}", target_chat_id=chat_id)
 
-def _execute_full_cycle_command(chat_id: str):
-    """Worker to trigger full pipeline cycle (Morning + Monitor + Evening)."""
+def _execute_full_cycle_command(chat_id: str, force: bool = False):
+    """Worker to trigger full pipeline cycle (Live/Morning + Monitor + Evening)."""
     import main
     from zoneinfo import ZoneInfo
     from database import get_predictions_by_date
     from config import TOP_N_PREDICTIONS
     date_str = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")
-    existing = get_predictions_by_date(date_str)
-    if existing and len(existing) >= TOP_N_PREDICTIONS:
+    existing = get_predictions_by_date(date_str) if not force else None
+    if existing and len(existing) >= TOP_N_PREDICTIONS and not force:
         tickers_str = ", ".join([p.get('ticker', '') for p in existing])
         send_telegram_message(
             f"🔄 *Resuming Full Pipeline Cycle for {date_str}...* 🚀\n"
@@ -230,21 +230,22 @@ def _execute_full_cycle_command(chat_id: str):
             f"• 🌅 *Phase 1:* Reusing active morning predictions: *{tickers_str}*\n"
             f"• ⏱️ *Phase 2:* 1-Minute Live Intraday Tracking\n"
             f"• 🌆 *Phase 3:* Evening P&L Report & Retraining\n\n"
-            f"⏳ Proceeding to Phase 2 Live Tracking now...",
+            f"⏳ Proceeding to Phase 2 Live Tracking now...\n"
+            f"💡 (Send `/full_pipeline force` to run fresh analysis at current live prices)",
             target_chat_id=chat_id
         )
     else:
         send_telegram_message(
             f"🔄 *Starting Full Pipeline Cycle for {date_str}...* 🚀\n"
             f"───────────────────────────\n"
-            f"• 🌅 *Phase 1:* Morning Predictions (< ₹500 stocks, Gemini AI + News)\n"
-            f"• ⏱️ *Phase 2:* 1-Minute Live Intraday Tracking\n"
+            f"• 🌅 *Phase 1:* Live Analysis & Profitable Stock Picks (< ₹500, Gemini AI + Market Status)\n"
+            f"• ⏱️ *Phase 2:* 1-Minute Live Intraday Tracking from Buy Time\n"
             f"• 🌆 *Phase 3:* Evening P&L Report & Retraining\n\n"
-            f"⏳ Processing Morning Prediction now. Please wait ~15-20s...",
+            f"⏳ Running live analysis now. Please wait ~15-20s...",
             target_chat_id=chat_id
         )
     try:
-        main.run_full_cycle_mode(date_str, send_telegram=True, target_chat_id=chat_id)
+        main.run_full_cycle_mode(date_str, send_telegram=True, target_chat_id=chat_id, force=force)
     except Exception as e:
         send_telegram_message(f"❌ Error during full cycle execution: {e}", target_chat_id=chat_id)
 
@@ -386,8 +387,9 @@ def handle_telegram_message(msg: dict):
         threading.Thread(target=_execute_evening_command, args=(chat_id,), daemon=True).start()
 
     elif cmd == "/full_cycle":
+        force = ("force" in args or "--force" in args or "force" in clean_lower)
         state = set_pipeline_state(True, source=f"Telegram ({chat_id})")
-        threading.Thread(target=_execute_full_cycle_command, args=(chat_id,), daemon=True).start()
+        threading.Thread(target=_execute_full_cycle_command, args=(chat_id, force), daemon=True).start()
 
     elif cmd == "/news":
         threading.Thread(target=_execute_news_command, args=(chat_id,), daemon=True).start()

@@ -12,7 +12,7 @@ from config import (
     TOP_N_PREDICTIONS, PROFIT_TARGET_INR, STOP_LOSS_INR,
     TRAILING_SL_PUSH_INR, TRAILING_SL_STEP_INR, MIN_AI_CONFIDENCE_THRESHOLD
 )
-from data_fetcher import evaluate_intraday_trade_1m, FEATURE_COLUMNS
+from data_fetcher import evaluate_intraday_trade_1m, fetch_latest_ticker_features, FEATURE_COLUMNS
 from reporter import generate_morning_report_markdown, generate_evening_report_markdown
 from database import save_predictions, get_predictions_by_date, save_outcomes, get_outcomes_by_date
 from ml_model import TechStockPredictor
@@ -545,6 +545,156 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
         self.assertEqual(len(picks), 2)
         for p in picks:
             self.assertGreaterEqual(p['confidence_score'], 95.0)
+
+    def test_10am_trigger_uses_live_buy_price_not_opening_price(self):
+        """
+        Verify that when triggered at 10:00 AM IST during live trading hours,
+        buy_price / starting_price uses the live 10:00 AM price (154.50) rather than
+        the 09:15 AM opening/starting price (150.00), and partial volume is scaled.
+        """
+        ist = ZoneInfo("Asia/Kolkata")
+        fake_10am = datetime.datetime(2026, 12, 4, 10, 0, tzinfo=ist)
+
+        # 50 daily bars ending today with Open=150.00 and partial 45-min volume=150k (avg full day=1M)
+        dates = pd.date_range(end="2026-12-04", periods=50, freq="B")
+        daily_df = pd.DataFrame({
+            'Open': [148.0] * 49 + [150.0],
+            'High': [151.0] * 49 + [155.0],
+            'Low': [147.0] * 49 + [149.8],
+            'Close': [149.0] * 49 + [154.0],
+            'Volume': [1000000.0] * 49 + [150000.0],
+        }, index=dates)
+
+        # 1m intraday bars from 09:15 to 10:00 where current 10:00 AM Close = 154.50
+        intraday_times = [
+            datetime.datetime(2026, 12, 4, 9, 15, tzinfo=ist),
+            datetime.datetime(2026, 12, 4, 9, 45, tzinfo=ist),
+            datetime.datetime(2026, 12, 4, 10, 0, tzinfo=ist),
+        ]
+        intraday_df = pd.DataFrame({
+            'Open': [150.0, 152.0, 153.8],
+            'High': [152.2, 154.0, 155.0],
+            'Low': [149.8, 151.8, 153.5],
+            'Close': [152.0, 153.8, 154.5],
+            'Volume': [60000.0, 45000.0, 45000.0],
+        }, index=intraday_times)
+
+        def mock_download(ticker, period="6mo", interval="1d", progress=False):
+            return intraday_df.copy() if interval == "1m" else daily_df.copy()
+
+        class FakeDatetime(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_10am
+
+        with patch('data_fetcher.datetime.datetime', FakeDatetime):
+            with patch('data_fetcher.yf.download', side_effect=mock_download):
+                res = fetch_latest_ticker_features("TATASTEEL.NS")
+
+        self.assertIsNotNone(res)
+        self.assertEqual(res['buy_price'], 154.5)
+        self.assertEqual(res['starting_price'], 154.5)
+        self.assertEqual(res['entry_time'], "10:00")
+        self.assertEqual(res['intraday_gain_pct'], 3.0)
+        self.assertTrue(res['above_vwap'])
+        # 45 minutes into 375-min day: 150k * (375/45) = 1.25M vs 1M 20-day avg => ratio > 1.0
+        self.assertGreater(res['features']['volume_ratio'], 1.0)
+
+    def test_evaluate_intraday_trade_1m_respects_entry_time_10am(self):
+        """
+        Verify that when a stock is bought at 10:00 AM at 405.00, price spikes/dips
+        from 09:20 AM BEFORE entry_time do NOT falsely trigger target or stop loss.
+        """
+        ist = ZoneInfo("Asia/Kolkata")
+        target_date_str = "2026-11-04"
+        timestamps = [
+            datetime.datetime(2026, 11, 4, 9, 20, tzinfo=ist),   # Pre-entry spike to 415 (must ignore!)
+            datetime.datetime(2026, 11, 4, 9, 45, tzinfo=ist),   # Pre-entry dip to 398 (must ignore!)
+            datetime.datetime(2026, 11, 4, 10, 5, tzinfo=ist),   # Entry active: rises slightly
+            datetime.datetime(2026, 11, 4, 10, 20, tzinfo=ist),  # Hits 407 (+2 target) -> SL moves to 406
+            datetime.datetime(2026, 11, 4, 10, 35, tzinfo=ist),  # Pullback hits trailing SL 406
+            datetime.datetime(2026, 11, 4, 15, 29, tzinfo=ist),
+        ]
+        mock_df = pd.DataFrame({
+            'Open':  [400.0, 412.0, 405.0, 406.0, 407.0, 404.0],
+            'High':  [415.0, 412.0, 406.2, 407.5, 407.2, 404.5],
+            'Low':   [399.0, 398.0, 404.8, 405.8, 405.5, 403.5],
+            'Close': [412.0, 404.5, 406.0, 407.2, 405.8, 404.0]
+        }, index=timestamps)
+
+        with patch('data_fetcher.fetch_intraday_1m_data', return_value=mock_df):
+            result = evaluate_intraday_trade_1m(
+                ticker="TEST.NS",
+                entry_price=405.0,
+                target_date_str=target_date_str,
+                entry_time="10:00"
+            )
+
+        self.assertIn("TARGET_MET_TRAILING_STOP", result['exit_reason'])
+        self.assertEqual(result['exit_price'], 406.0)
+        self.assertEqual(result['exit_time'], "10:35")
+        self.assertEqual(result['pnl_per_share'], 1.0)
+
+    def test_unconfident_alert_includes_market_status_and_gemini_analysis(self):
+        """
+        Verify that when AI is not confident, the generated alert contains:
+        - 'AI is not confident for todays market'
+        - Indian & Global Market Status (GREEN / RED)
+        - Gemini AI Market Analysis and screened candidate reasoning
+        """
+        mock_market_ctx = {
+            "indian_markets": {
+                "Nifty 50": {"last_close": 25500.0, "change_pct": -0.65, "color": "RED"},
+                "BSE Sensex": {"last_close": 83000.0, "change_pct": -0.70, "color": "RED"}
+            },
+            "indian_status": "RED",
+            "indian_avg_pct": -0.68,
+            "global_status": "RED",
+            "global_avg_pct": -0.90,
+            "overall_tone": "BEARISH",
+            "summary_text": "🔴 Nifty 50 (India): 25,500.00 (-0.65%)\n🔴 S&P 500: 5,800.00 (-0.90%)",
+            "news_items": [{"source": "Moneycontrol", "title": "Indices slip on weak global cues"}],
+            "formatted_news_text": "1. [Moneycontrol] Indices slip on weak global cues",
+            "global_cues": {
+                "indian_markets": {
+                    "Nifty 50": {"last_close": 25500.0, "change_pct": -0.65},
+                    "BSE Sensex": {"last_close": 83000.0, "change_pct": -0.70}
+                },
+                "us_markets": {"S&P 500": {"last_close": 5800.0, "change_pct": -0.90}},
+                "asian_markets": {"Singapore Straits Times": {"last_close": 3700.0, "change_pct": -0.40}},
+                "indian_status": "RED",
+                "indian_avg_pct": -0.68,
+                "global_status": "RED",
+                "global_avg_pct": -0.65,
+            }
+        }
+        mock_candidates = [
+            {"ticker": "TATASTEEL.NS", "buy_price": 152.0, "starting_price": 152.0, "confidence_score": 88.5, "signal_reasons": "Below VWAP, weak volume"}
+        ]
+
+        def fake_predict(self, tickers):
+            self.last_candidates = mock_candidates
+            self.last_evaluated_picks = mock_candidates
+            self.last_market_context = mock_market_ctx
+            return []
+
+        with patch('main.save_predictions'):
+            with patch('main.set_daily_session_status'):
+                with patch('main.get_predictions_by_date', return_value=[]):
+                    with patch.object(TechStockPredictor, 'predict_top_5_gainers', autospec=True, side_effect=fake_predict):
+                        with patch('main.get_market_context_summary', return_value=mock_market_ctx):
+                            with patch('gemini_analyzer.is_gemini_configured', return_value=True):
+                                with patch('gemini_analyzer.get_gemini_api_key', return_value='test-key-123456'):
+                                    with patch('gemini_analyzer._call_gemini_api', return_value="• Indian markets are trading in RED.\n• No stocks under ₹500 cleared >95% conviction."):
+                                        report = run_morning_mode("2026-12-04", send_telegram=False, force=True)
+
+        self.assertIn("AI is not confident for todays market", report)
+        self.assertIn("RED", report)
+        self.assertIn("Nifty 50", report)
+        self.assertIn("BSE Sensex", report)
+        self.assertIn("GEMINI AI MARKET ANALYSIS", report)
+        self.assertIn("Indian markets are trading in RED", report)
+        self.assertIn("TATASTEEL.NS", report)
 
 if __name__ == '__main__':
     unittest.main()

@@ -15,7 +15,10 @@ from config import (
     TRAILING_SL_PUSH_INR, TRAILING_SL_STEP_INR
 )
 from database import get_predictions_by_date, save_outcomes, get_outcomes_by_date
-from data_fetcher import fetch_intraday_1m_data, normalize_ticker, _to_scalar, evaluate_intraday_trade_1m
+from data_fetcher import (
+    fetch_intraday_1m_data, normalize_ticker, _to_scalar,
+    evaluate_intraday_trade_1m, extract_entry_time_from_prediction
+)
 from telegram_bot import send_telegram_message
 
 def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, single_pass: bool = False):
@@ -47,12 +50,14 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
     for p in predictions:
         ticker = p['ticker']
         entry_price = p['starting_price']
+        entry_time = extract_entry_time_from_prediction(p, date_str)
         qty = p.get('quantity') or max(1, int(INVESTMENT_PER_STOCK / entry_price))
         inv_amt = p.get('invested_amount') or round(qty * entry_price, 2)
         
         active_positions[ticker] = {
             'ticker': ticker,
             'entry_price': entry_price,
+            'entry_time': entry_time,
             'target_price': round(entry_price + PROFIT_TARGET_INR, 2),
             'stop_loss_price': round(entry_price - STOP_LOSS_INR, 2),
             'initial_stop_loss': round(entry_price - STOP_LOSS_INR, 2),
@@ -109,11 +114,22 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
                 print(f"  • {ticker}: Waiting for 1m bar data...")
                 continue
 
-            # Ensure 1m bar strictly matches the target date
+            # Ensure 1m bar strictly matches target date in IST & starts at/after entry_time
+            ist = ZoneInfo("Asia/Kolkata")
             df_1m.index = pd.to_datetime(df_1m.index)
+            if df_1m.index.tz is None:
+                df_1m.index = df_1m.index.tz_localize(ist)
+            else:
+                df_1m.index = df_1m.index.tz_convert(ist)
             today_bars = df_1m[df_1m.index.strftime('%Y-%m-%d') == date_str]
+            if pos.get('entry_time') and not today_bars.empty:
+                try:
+                    entry_t_obj = datetime.datetime.strptime(pos['entry_time'].strip()[:5], "%H:%M").time()
+                    today_bars = today_bars[today_bars.index.time >= entry_t_obj]
+                except ValueError:
+                    pass
             if today_bars.empty:
-                print(f"  • {ticker}: Waiting for today's ({date_str}) 1m bar data...")
+                print(f"  • {ticker}: Waiting for 1m bar data from entry time ({pos.get('entry_time') or '09:15'} IST) on {date_str}...")
                 continue
 
             last_row = today_bars.iloc[-1]
@@ -287,7 +303,8 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
                         entry_price=pos['entry_price'],
                         target_date_str=date_str,
                         target_rupees=PROFIT_TARGET_INR,
-                        stop_loss_rupees=STOP_LOSS_INR
+                        stop_loss_rupees=STOP_LOSS_INR,
+                        entry_time=pos.get('entry_time')
                     )
                     if sim.get('exit_reason') and sim['exit_reason'] not in ['SESSION_PENDING', 'MARKET_NOT_OPEN_YET']:
                         pos['status'] = 'CLOSED'
@@ -340,7 +357,8 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
                         entry_price=pos['entry_price'],
                         target_date_str=date_str,
                         target_rupees=PROFIT_TARGET_INR,
-                        stop_loss_rupees=STOP_LOSS_INR
+                        stop_loss_rupees=STOP_LOSS_INR,
+                        entry_time=pos.get('entry_time')
                     )
                     pos['status'] = 'CLOSED'
                     pos['exit_price'] = sim['exit_price']

@@ -90,6 +90,8 @@ def init_db():
             cursor.execute("ALTER TABLE predictions ADD COLUMN selection_basis TEXT")
         if "news_impact" not in pred_cols:
             cursor.execute("ALTER TABLE predictions ADD COLUMN news_impact TEXT")
+        if "entry_time" not in pred_cols:
+            cursor.execute("ALTER TABLE predictions ADD COLUMN entry_time TEXT")
 
         cursor.execute("PRAGMA table_info(outcomes)")
         out_cols = [col[1] for col in cursor.fetchall()]
@@ -209,6 +211,8 @@ def save_predictions(date_str: str, predictions: List[Dict[str, Any]]) -> None:
                     rec['selection_basis'] = p['selection_basis']
                 if p.get('news_impact'):
                     rec['news_impact'] = p['news_impact']
+                if p.get('entry_time'):
+                    rec['entry_time'] = p['entry_time']
                 records.append(rec)
             if records:
                 try:
@@ -243,8 +247,8 @@ def save_predictions(date_str: str, predictions: List[Dict[str, Any]]) -> None:
         for p in predictions:
             cursor.execute('''
                 INSERT INTO predictions 
-                (date, ticker, rank, starting_price, expected_gain_pct, target_price, stop_loss, confidence_score, signal_reasons, quantity, invested_amount, selection_basis, news_impact)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (date, ticker, rank, starting_price, expected_gain_pct, target_price, stop_loss, confidence_score, signal_reasons, quantity, invested_amount, selection_basis, news_impact, entry_time)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 date_str,
                 p['ticker'],
@@ -258,7 +262,8 @@ def save_predictions(date_str: str, predictions: List[Dict[str, Any]]) -> None:
                 p.get('quantity', 0),
                 p.get('invested_amount', 0.0),
                 p.get('selection_basis', ''),
-                p.get('news_impact', '')
+                p.get('news_impact', ''),
+                p.get('entry_time', '')
             ))
         conn.commit()
 

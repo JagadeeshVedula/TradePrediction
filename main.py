@@ -10,12 +10,14 @@ if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8')
 
 from config import DEFAULT_TECH_TICKERS, TOP_N_PREDICTIONS, MIN_AI_CONFIDENCE_THRESHOLD
-from database import init_db, save_predictions, save_outcomes, get_predictions_by_date
+from database import init_db, save_predictions, save_outcomes, get_predictions_by_date, set_daily_session_status, get_daily_session_status
 
 from ml_model import TechStockPredictor
 from reporter import generate_morning_report_markdown, generate_evening_report_markdown
 from telegram_bot import send_telegram_message, test_telegram_connection, get_telegram_chat_ids
 from intraday_tracker import run_intraday_1m_tracker
+from market_news import get_market_context_summary
+from gemini_analyzer import generate_unconfident_market_analysis_markdown
 
 def parse_args():
     parser = argparse.ArgumentParser(description=f"Top {TOP_N_PREDICTIONS} Indian Stocks (< ₹500) Gain Predictor & Intraday 1m Tracker System")
@@ -61,7 +63,8 @@ def run_morning_mode(date_str: str, send_telegram: bool = False, target_chat_id:
         existing = get_predictions_by_date(date_str)
         if existing and len(existing) >= TOP_N_PREDICTIONS:
             print(f"📌 Preserving active Top {len(existing)} morning predictions already recorded for {date_str}.")
-            report = generate_morning_report_markdown(date_str, existing)
+            market_ctx = get_market_context_summary()
+            report = generate_morning_report_markdown(date_str, existing, market_context=market_ctx)
             print("\n" + report + "\n")
             if send_telegram:
                 print("📤 Sending Morning Report to Telegram Channel...")
@@ -71,17 +74,30 @@ def run_morning_mode(date_str: str, send_telegram: bool = False, target_chat_id:
     predictor = TechStockPredictor()
     top_picks = predictor.predict_top_5_gainers(DEFAULT_TECH_TICKERS)
     if not top_picks or len(top_picks) < TOP_N_PREDICTIONS:
-        msg = (
-            f"⚠️ *AI Trading Alert ({date_str}):*\n"
-            f"🛡️ *AI is not confident for todays market.*\n"
-            f"No 2 stocks met the required >{MIN_AI_CONFIDENCE_THRESHOLD:.0f}% confidence threshold for intraday trading.\n"
-            f"💰 Capital is 100% preserved. No trades recommended today."
+        market_ctx = getattr(predictor, 'last_market_context', None) or get_market_context_summary()
+        evaluated_picks = getattr(predictor, 'last_evaluated_picks', None)
+        candidates = getattr(predictor, 'last_candidates', None)
+
+        msg = generate_unconfident_market_analysis_markdown(
+            date_str=date_str,
+            market_context=market_ctx,
+            evaluated_picks=evaluated_picks,
+            candidates=candidates
         )
         print("\n" + msg + "\n")
         # Only wipe predictions if no valid predictions were already stored today
         existing = get_predictions_by_date(date_str)
         if not existing or len(existing) < TOP_N_PREDICTIONS:
             save_predictions(date_str, [])
+            # Persist rich market status & Gemini reasoning in session status notes
+            ind_s = market_ctx.get("indian_status", "NEUTRAL")
+            ind_p = market_ctx.get("indian_avg_pct", 0.0)
+            glob_s = market_ctx.get("global_status", "NEUTRAL")
+            set_daily_session_status(
+                date_str,
+                "AI_UNCONFIDENT",
+                f"Indian Market: {ind_s} ({ind_p:+.2f}%) | Global Cues: {glob_s} | Confidence threshold >{MIN_AI_CONFIDENCE_THRESHOLD:.0f}% not met"
+            )
         if send_telegram:
             print("📤 Sending Alert to Telegram Channel...")
             send_telegram_message(msg, target_chat_id=target_chat_id)
@@ -111,11 +127,18 @@ def run_evening_mode(date_str: str, send_telegram: bool = True, target_chat_id: 
 
     summary = predictor.retrain_evening_feedback_loop(date_str, DEFAULT_TECH_TICKERS)
     if summary.get('status') == 'AI_UNCONFIDENT':
+        session_info = get_daily_session_status(date_str) or {}
+        unconf_report = generate_unconfident_market_analysis_markdown(
+            date_str=date_str,
+            market_context=get_market_context_summary(),
+            saved_notes=session_info.get('notes', '')
+        )
         msg = (
             f"🌆 *Evening Market Summary ({date_str}):*\n"
             f"🛡️ *AI was not confident for today's market.*\n"
             f"No trades were placed today as no 2 stocks met the required >{MIN_AI_CONFIDENCE_THRESHOLD:.0f}% confidence threshold.\n"
-            f"💰 Capital is 100% preserved. Ready for the next trading session! 🚀"
+            f"💰 Capital is 100% preserved. Ready for the next trading session! 🚀\n\n"
+            f"{unconf_report}"
         )
         print("\n" + msg + "\n")
         if send_telegram:
@@ -145,24 +168,24 @@ def run_evening_mode(date_str: str, send_telegram: bool = True, target_chat_id: 
         send_telegram_message(report, target_chat_id=target_chat_id)
     return report
 
-def run_full_cycle_mode(date_str: str, send_telegram: bool = True, target_chat_id: Optional[str] = None):
+def run_full_cycle_mode(date_str: str, send_telegram: bool = True, target_chat_id: Optional[str] = None, force: bool = False):
     """
     Execute complete end-to-end trading pipeline cycle:
-    1. Morning Prediction (Gemini AI + Global Cues) -> Telegram
+    1. Analysis & Prediction at trigger time (Gemini AI + Global & Indian Market Cues) -> Telegram
     2. 1-Minute Live Intraday Tracker (active during market hours until 15:30 IST)
     3. Evening Post-Market Close P&L Breakdown & Continuous ML Retraining -> Telegram
     """
     from zoneinfo import ZoneInfo
     print(f"🔄 Executing Full Pipeline Cycle for {date_str}...")
     
-    # Phase 1: Morning Prediction
-    print("🌅 Phase 1: Checking / Generating Morning Predictions (< ₹500 stocks)...")
-    existing = get_predictions_by_date(date_str)
-    if existing and len(existing) >= TOP_N_PREDICTIONS:
+    # Phase 1: Morning / Live Intraday Prediction
+    print("🌅 Phase 1: Checking / Generating Live Predictions (< ₹500 stocks)...")
+    existing = get_predictions_by_date(date_str) if not force else None
+    if existing and len(existing) >= TOP_N_PREDICTIONS and not force:
         print(f"📌 Phase 1: Reusing existing Top {len(existing)} morning predictions recorded for {date_str}.")
-        morning_res = generate_morning_report_markdown(date_str, existing)
+        morning_res = generate_morning_report_markdown(date_str, existing, market_context=get_market_context_summary())
     else:
-        morning_res = run_morning_mode(date_str, send_telegram=send_telegram, target_chat_id=target_chat_id)
+        morning_res = run_morning_mode(date_str, send_telegram=send_telegram, target_chat_id=target_chat_id, force=force)
         if morning_res and "AI is not confident" in str(morning_res):
             print(f"🛑 Halting full cycle for {date_str}: AI is not confident for today's market. Capital preserved.")
             return morning_res
@@ -230,7 +253,7 @@ def main():
         print("\n📰 Domestic News Headlines:")
         print(ctx.get("formatted_news_text", ""))
     elif args.mode in ["full-cycle", "full_cycle", "full_pipeline"]:
-        run_full_cycle_mode(date_str, send_telegram=True)
+        run_full_cycle_mode(date_str, send_telegram=True, force=args.force)
 
 if __name__ == "__main__":
     main()

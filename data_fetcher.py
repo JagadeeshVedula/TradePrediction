@@ -4,6 +4,7 @@ import numpy as np
 import datetime
 from zoneinfo import ZoneInfo
 from typing import Dict, Any, Tuple, Optional
+from config import MAX_STOCK_PRICE
 
 def compute_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
     """Compute technical indicators and predictive feature set on stock dataframe."""
@@ -85,45 +86,183 @@ def _to_scalar(val) -> float:
         val = val[0]
     return float(val)
 
+def extract_entry_time_from_prediction(pred: Dict[str, Any], date_str: str) -> Optional[str]:
+    """
+    Extract effective IST entry time (HH:MM) for a trade from prediction metadata.
+    Falls back cleanly to created_at converted to IST when created on the same date_str.
+    """
+    raw_et = pred.get('entry_time')
+    if raw_et and isinstance(raw_et, str) and ":" in raw_et:
+        clean_et = raw_et.strip()[:5]
+        try:
+            t_obj = datetime.datetime.strptime(clean_et, "%H:%M").time()
+            # Clamp pre-market entry time to market open 09:15
+            if t_obj < datetime.time(9, 15):
+                return "09:15"
+            return clean_et
+        except ValueError:
+            pass
+
+    created_at = pred.get('created_at')
+    if created_at and isinstance(created_at, str):
+        try:
+            ist = ZoneInfo("Asia/Kolkata")
+            ts_str = created_at.strip().replace("Z", "+00:00")
+            # Handle SQLite 'YYYY-MM-DD HH:MM:SS' (UTC) vs ISO timestamps
+            if "T" not in ts_str and "+" not in ts_str and len(ts_str) == 19:
+                dt = datetime.datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+            else:
+                dt = datetime.datetime.fromisoformat(ts_str)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.timezone.utc)
+            dt_ist = dt.astimezone(ist)
+            if dt_ist.strftime("%Y-%m-%d") == date_str:
+                t_obj = dt_ist.time()
+                if t_obj < datetime.time(9, 15):
+                    return "09:15"
+                if t_obj <= datetime.time(15, 30):
+                    return dt_ist.strftime("%H:%M")
+        except Exception:
+            pass
+
+    return None
+
+
 def fetch_latest_ticker_features(ticker: str, lookback_days: int = 120) -> Optional[Dict[str, Any]]:
-    """Fetch latest data for an Indian stock ticker and extract latest feature row and starting price."""
+    """
+    Fetch latest data for an Indian stock ticker and extract latest feature row + live buy price.
+    During active NSE trading hours (09:15-15:30 IST), incorporates live 1-minute intraday bars up to
+    the trigger time (e.g. 10:00 AM) so Buy Price is exact live market price (not day open) and
+    partial intraday volume is projected to full-day pace for accurate volume surge detection.
+    """
     ticker = normalize_ticker(ticker)
+    ist = ZoneInfo("Asia/Kolkata")
+    now_ist = datetime.datetime.now(ist)
+    today_str = now_ist.strftime('%Y-%m-%d')
+    is_trading_hours = (
+        now_ist.weekday() < 5
+        and (now_ist.hour > 9 or (now_ist.hour == 9 and now_ist.minute >= 15))
+        and (now_ist.hour < 15 or (now_ist.hour == 15 and now_ist.minute <= 30))
+    )
+
     try:
         df = yf.download(ticker, period="6mo", interval="1d", progress=False)
         if df.empty or len(df) < 35:
             return None
-            
+
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
-        
+
+        buy_price = None
+        intraday_gain_pct = None
+        above_vwap = None
+
+        prelim_close = _to_scalar(df['Close'].iloc[-1])
+
+        # During live market hours, inspect 1m intraday bars for stocks near/under target price
+        if is_trading_hours and (pd.isna(prelim_close) or prelim_close < MAX_STOCK_PRICE * 1.15):
+            try:
+                df_1m = yf.download(ticker, period="1d", interval="1m", progress=False)
+                if not df_1m.empty:
+                    if isinstance(df_1m.columns, pd.MultiIndex):
+                        df_1m.columns = df_1m.columns.get_level_values(0)
+                    df_1m.index = pd.to_datetime(df_1m.index)
+                    if df_1m.index.tz is None:
+                        df_1m.index = df_1m.index.tz_localize(ist)
+                    else:
+                        df_1m.index = df_1m.index.tz_convert(ist)
+
+                    today_1m = df_1m[df_1m.index.strftime('%Y-%m-%d') == today_str]
+                    if not today_1m.empty:
+                        buy_price = round(_to_scalar(today_1m['Close'].iloc[-1]), 2)
+                        intraday_open = _to_scalar(today_1m['Open'].iloc[0])
+                        intraday_high = float(today_1m['High'].max())
+                        intraday_low = float(today_1m['Low'].min())
+                        intraday_vol = float(today_1m['Volume'].sum()) if 'Volume' in today_1m.columns else 0.0
+
+                        if intraday_open > 0:
+                            intraday_gain_pct = round(((buy_price - intraday_open) / intraday_open) * 100, 2)
+
+                        if 'Volume' in today_1m.columns and intraday_vol > 0:
+                            vwap = float((today_1m['Close'] * today_1m['Volume']).sum() / intraday_vol)
+                            above_vwap = bool(buy_price >= vwap)
+                        else:
+                            above_vwap = bool(buy_price >= intraday_open)
+
+                        # Synchronize daily dataframe with live intraday state & projected volume pace
+                        elapsed_mins = max(10.0, min(375.0, (now_ist.hour * 60 + now_ist.minute) - (9 * 60 + 15)))
+                        scale_factor = 375.0 / elapsed_mins
+                        projected_vol = intraday_vol * scale_factor
+
+                        df['Close'] = df['Close'].astype(float)
+                        df['High'] = df['High'].astype(float)
+                        df['Low'] = df['Low'].astype(float)
+                        df['Volume'] = df['Volume'].astype(float)
+                        df_idx_dates = pd.to_datetime(df.index).strftime('%Y-%m-%d')
+                        if df_idx_dates[-1] == today_str:
+                            last_idx = df.index[-1]
+                            df.loc[last_idx, 'Close'] = float(buy_price)
+                            df.loc[last_idx, 'High'] = float(max(_to_scalar(df.loc[last_idx, 'High']), intraday_high))
+                            df.loc[last_idx, 'Low'] = float(min(_to_scalar(df.loc[last_idx, 'Low']), intraday_low))
+                            raw_vol = _to_scalar(df.loc[last_idx, 'Volume'])
+                            eff_vol = raw_vol * scale_factor if raw_vol > 0 else projected_vol
+                            if eff_vol > 0:
+                                df.loc[last_idx, 'Volume'] = float(eff_vol)
+                        elif df_idx_dates[-1] < today_str and projected_vol > 0:
+                            new_idx = pd.Timestamp(today_str)
+                            if getattr(df.index, 'tz', None) is not None:
+                                new_idx = new_idx.tz_localize(df.index.tz)
+                            new_row = pd.DataFrame({
+                                'Open': [intraday_open],
+                                'High': [intraday_high],
+                                'Low': [intraday_low],
+                                'Close': [buy_price],
+                                'Volume': [projected_vol]
+                            }, index=[new_idx])
+                            df = pd.concat([df, new_row])
+            except Exception:
+                pass
+
+        # Fallback for buy_price: real-time fast_info last_price -> latest Close -> latest Open
+        if not buy_price or buy_price <= 0:
+            try:
+                fast_p = getattr(yf.Ticker(ticker).fast_info, 'last_price', None)
+                if fast_p and float(fast_p) > 0 and not pd.isna(fast_p):
+                    buy_price = round(float(fast_p), 2)
+            except Exception:
+                pass
+
+        if not buy_price or buy_price <= 0:
+            close_p = _to_scalar(df['Close'].iloc[-1])
+            if not pd.isna(close_p) and close_p > 0:
+                buy_price = round(close_p, 2)
+        if not buy_price or buy_price <= 0:
+            buy_price = round(_to_scalar(df['Open'].iloc[-1]), 2)
+
         df_ind = compute_technical_indicators(df)
         df_clean = df_ind.dropna(subset=FEATURE_COLUMNS)
         if df_clean.empty:
             return None
-            
-        latest_row = df_clean.iloc[-1]
-        
-        # Get starting price: prefer real-time fast_info last_price, fallback to daily Open/Close
-        starting_price = None
-        try:
-            fast_p = getattr(yf.Ticker(ticker).fast_info, 'last_price', None)
-            if fast_p and float(fast_p) > 0 and not pd.isna(fast_p):
-                starting_price = round(float(fast_p), 2)
-        except Exception:
-            pass
 
-        if not starting_price or starting_price <= 0:
-            starting_price = _to_scalar(df['Open'].iloc[-1])
-        if pd.isna(starting_price) or starting_price <= 0:
-            starting_price = _to_scalar(df['Close'].iloc[-1])
-            
+        latest_row = df_clean.iloc[-1]
         features = {col: _to_scalar(latest_row[col]) for col in FEATURE_COLUMNS}
-        
+
+        if is_trading_hours:
+            entry_time = now_ist.strftime('%H:%M')
+        elif now_ist.weekday() < 5 and (now_ist.hour < 9 or (now_ist.hour == 9 and now_ist.minute < 15)):
+            entry_time = "09:15"
+        else:
+            entry_time = "15:30"
+
         return {
             'ticker': ticker,
-            'starting_price': starting_price,
+            'starting_price': buy_price,
+            'buy_price': buy_price,
+            'entry_time': entry_time,
+            'intraday_gain_pct': intraday_gain_pct,
+            'above_vwap': above_vwap,
             'features': features,
-            'date': str(latest_row.name.strftime('%Y-%m-%d')) if hasattr(latest_row.name, 'strftime') else str(datetime.date.today())
+            'date': str(latest_row.name.strftime('%Y-%m-%d')) if hasattr(latest_row.name, 'strftime') else today_str
         }
     except Exception as e:
         print(f"Error fetching data for {ticker}: {e}")
@@ -234,7 +373,8 @@ def evaluate_intraday_trade_1m(
     stop_loss_rupees: float = 1.0,
     pre_10am_target_rupees: float = 10.0,
     trailing_sl_push: float = 2.0,
-    trailing_sl_step: float = 1.0
+    trailing_sl_step: float = 1.0,
+    entry_time: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     Evaluate intraday price action minute-by-minute against updated strategy rules:
@@ -283,12 +423,23 @@ def evaluate_intraday_trade_1m(
         else:
             df_1m.index = df_1m.index.tz_convert(ist)
         matching_bars = df_1m[df_1m.index.strftime('%Y-%m-%d') == target_date_str]
+        # Only track price action at or after the exact entry/buy timestamp (e.g. 10:00 IST)
+        if entry_time and not matching_bars.empty:
+            try:
+                entry_t_obj = datetime.datetime.strptime(entry_time.strip()[:5], "%H:%M").time()
+                matching_bars = matching_bars[matching_bars.index.time >= entry_t_obj]
+            except ValueError:
+                pass
     else:
         matching_bars = pd.DataFrame()
 
     if matching_bars.empty:
-        # Check daily actuals for past dates
-        daily_actuals = fetch_market_close_actuals(ticker, target_date_str)
+        # Only fallback to daily actuals if date is in the past or today's market has closed (>= 15:30 IST)
+        is_past_or_closed = (
+            target_date_str < today_str
+            or (target_date_str == today_str and (now_ist.hour > 15 or (now_ist.hour == 15 and now_ist.minute >= 30)))
+        )
+        daily_actuals = fetch_market_close_actuals(ticker, target_date_str) if is_past_or_closed else None
         if daily_actuals:
             close_p = daily_actuals['close_price']
             high_p = daily_actuals['high_price']

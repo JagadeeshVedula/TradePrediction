@@ -9,7 +9,12 @@ from typing import Dict, List, Any, Optional
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-# Global Index Tickers on Yahoo Finance
+# Global & Indian Index Tickers on Yahoo Finance
+INDIAN_INDICES = {
+    "Nifty 50": "^NSEI",
+    "BSE Sensex": "^BSESN"
+}
+
 US_INDICES = {
     "S&P 500": "^GSPC",
     "Nasdaq": "^IXIC",
@@ -54,26 +59,51 @@ def clean_html_text(raw_text: Optional[str]) -> str:
 
 def fetch_global_market_cues() -> Dict[str, Any]:
     """
-    Fetch previous trading day performance for US and Asian/Singapore indices.
-    Returns structured metrics including close, change, % change, and sentiment.
+    Fetch live Indian indices (Nifty 50 & Sensex) and latest US/Asian/Singapore indices.
+    Returns structured metrics including close, % change, GREEN/RED status, and overall tone.
     """
     results = {
+        "indian_markets": {},
         "us_markets": {},
         "asian_markets": {},
+        "indian_status": "NEUTRAL",
+        "indian_avg_pct": 0.0,
+        "global_status": "NEUTRAL",
+        "global_avg_pct": 0.0,
         "overall_tone": "NEUTRAL",
         "summary_text": ""
     }
 
-    all_symbols = list(US_INDICES.values()) + list(ASIAN_INDICES.values())
+    all_symbols = list(INDIAN_INDICES.values()) + list(US_INDICES.values()) + list(ASIAN_INDICES.values())
     try:
         data = yf.download(all_symbols, period="5d", progress=False)
-        if data.empty or "Close" not in data:
-            return results
+        close_df = data["Close"] if (not data.empty and "Close" in data) else None
 
-        close_df = data["Close"]
+        # Helper to compute live/latest change (prefers fast_info for live intraday Green/Red accuracy)
+        def get_stat(sym: str, prefer_live: bool = False) -> Optional[Dict[str, Any]]:
+            if prefer_live:
+                try:
+                    fi = yf.Ticker(sym).fast_info
+                    last_p = getattr(fi, "last_price", None)
+                    prev_c = getattr(fi, "previous_close", None)
+                    if last_p and prev_c and float(last_p) > 0 and float(prev_c) > 0:
+                        last_close = float(last_p)
+                        prev_close = float(prev_c)
+                        change = last_close - prev_close
+                        change_pct = (change / prev_close) * 100
+                        return {
+                            "last_close": round(last_close, 2),
+                            "prev_close": round(prev_close, 2),
+                            "change": round(change, 2),
+                            "change_pct": round(change_pct, 2),
+                            "color": "GREEN" if change_pct >= 0 else "RED",
+                            "sentiment": "BULLISH" if change_pct >= 0.2 else ("BEARISH" if change_pct <= -0.2 else "FLAT")
+                        }
+                except Exception:
+                    pass
 
-        # Helper to compute change
-        def get_stat(sym: str) -> Optional[Dict[str, Any]]:
+            if close_df is None or sym not in close_df:
+                return None
             try:
                 series = close_df[sym].dropna()
                 if len(series) < 2:
@@ -87,35 +117,57 @@ def fetch_global_market_cues() -> Dict[str, Any]:
                     "prev_close": round(prev_close, 2),
                     "change": round(change, 2),
                     "change_pct": round(change_pct, 2),
+                    "color": "GREEN" if change_pct >= 0 else "RED",
                     "sentiment": "BULLISH" if change_pct >= 0.2 else ("BEARISH" if change_pct <= -0.2 else "FLAT")
                 }
             except Exception:
                 return None
 
+        for name, sym in INDIAN_INDICES.items():
+            st = get_stat(sym, prefer_live=True)
+            if st:
+                results["indian_markets"][name] = st
+
         for name, sym in US_INDICES.items():
-            st = get_stat(sym)
+            st = get_stat(sym, prefer_live=False)
             if st:
                 results["us_markets"][name] = st
 
         for name, sym in ASIAN_INDICES.items():
-            st = get_stat(sym)
+            st = get_stat(sym, prefer_live=True)
             if st:
                 results["asian_markets"][name] = st
 
-        # Calculate overall market tone
+        # Indian market GREEN/RED status
+        ind_pcts = [v["change_pct"] for v in results["indian_markets"].values()]
+        ind_avg = sum(ind_pcts) / len(ind_pcts) if ind_pcts else 0.0
+        results["indian_avg_pct"] = round(ind_avg, 2)
+        if ind_pcts:
+            results["indian_status"] = "GREEN" if ind_avg >= 0 else "RED"
+
+        # Calculate overall global market tone
         us_pcts = [v["change_pct"] for v in results["us_markets"].values()]
         asian_pcts = [v["change_pct"] for v in results["asian_markets"].values()]
-        all_pcts = us_pcts + asian_pcts
-        avg_pct = sum(all_pcts) / len(all_pcts) if all_pcts else 0.0
+        global_pcts = us_pcts + asian_pcts
+        global_avg = sum(global_pcts) / len(global_pcts) if global_pcts else 0.0
+        results["global_avg_pct"] = round(global_avg, 2)
+        if global_pcts:
+            results["global_status"] = "GREEN" if global_avg >= 0 else "RED"
 
-        if avg_pct >= 0.35:
+        # Weight live Indian indices together with global cues when Indian markets have data
+        combined_avg = (ind_avg * 0.6 + global_avg * 0.4) if (ind_pcts and global_pcts) else (ind_avg if ind_pcts else global_avg)
+
+        if combined_avg >= 0.30:
             results["overall_tone"] = "BULLISH"
-        elif avg_pct <= -0.35:
+        elif combined_avg <= -0.30:
             results["overall_tone"] = "BEARISH"
         else:
             results["overall_tone"] = "MIXED/NEUTRAL"
 
         lines = []
+        for name, st in results["indian_markets"].items():
+            sym_icon = "🟢" if st["change_pct"] >= 0 else "🔴"
+            lines.append(f"{sym_icon} {name} (India): {st['last_close']:,.2f} ({st['change_pct']:+.2f}%)")
         for name, st in results["us_markets"].items():
             sym_icon = "🟢" if st["change_pct"] >= 0 else "🔴"
             lines.append(f"{sym_icon} {name}: {st['last_close']:,.2f} ({st['change_pct']:+.2f}%)")
@@ -209,11 +261,65 @@ def get_market_context_summary() -> Dict[str, Any]:
 
     return {
         "global_cues": global_cues,
+        "indian_markets": global_cues.get("indian_markets", {}),
+        "indian_status": global_cues.get("indian_status", "NEUTRAL"),
+        "indian_avg_pct": global_cues.get("indian_avg_pct", 0.0),
+        "global_status": global_cues.get("global_status", "NEUTRAL"),
+        "global_avg_pct": global_cues.get("global_avg_pct", 0.0),
         "news_items": news_items,
         "formatted_news_text": "\n".join(formatted_news),
         "overall_tone": global_cues.get("overall_tone", "NEUTRAL"),
         "summary_text": global_cues.get("summary_text", "")
     }
+
+
+def format_market_status_lines(market_context: Optional[Dict[str, Any]]) -> List[str]:
+    """Format Indian & Global market GREEN/RED status lines cleanly for Telegram/Markdown reports."""
+    if not market_context:
+        return []
+
+    lines: List[str] = []
+    gc = market_context.get("global_cues", {}) or {}
+    ind_markets = market_context.get("indian_markets") or gc.get("indian_markets", {})
+    us_markets = gc.get("us_markets", {})
+    asian_markets = gc.get("asian_markets", {})
+
+    ind_status = market_context.get("indian_status") or gc.get("indian_status", "NEUTRAL")
+    ind_avg = market_context.get("indian_avg_pct", gc.get("indian_avg_pct", 0.0))
+    glob_status = market_context.get("global_status") or gc.get("global_status", "NEUTRAL")
+    glob_avg = market_context.get("global_avg_pct", gc.get("global_avg_pct", 0.0))
+
+    if ind_markets:
+        ind_badge = f"🟢 GREEN ({ind_avg:+.2f}%)" if ind_status == "GREEN" else (f"🔴 RED ({ind_avg:+.2f}%)" if ind_status == "RED" else "🟡 NEUTRAL")
+        lines.append(f"🇮🇳 *INDIAN MARKET STATUS:* {ind_badge}")
+        ind_parts = []
+        for name, st in ind_markets.items():
+            icon = "🟢" if st["change_pct"] >= 0 else "🔴"
+            ind_parts.append(f"{icon} {name}: {st['last_close']:,.2f} ({st['change_pct']:+.2f}%)")
+        if ind_parts:
+            lines.append("  • " + " | ".join(ind_parts))
+
+    tone = market_context.get("overall_tone", "NEUTRAL")
+    if glob_status in ("GREEN", "RED"):
+        glob_badge = f"🟢 GREEN ({glob_avg:+.2f}%)" if glob_status == "GREEN" else f"🔴 RED ({glob_avg:+.2f}%)"
+    else:
+        glob_badge = "🟢 GREEN (BULLISH)" if tone == "BULLISH" else ("🔴 RED (BEARISH)" if tone == "BEARISH" else "🟡 MIXED/NEUTRAL")
+
+    lines.append(f"🌐 *GLOBAL CUES (US & SINGAPORE):* {glob_badge}")
+    cue_parts = []
+    for name in ["S&P 500", "Nasdaq", "Dow Jones"]:
+        if name in us_markets:
+            st = us_markets[name]
+            icon = "🟢" if st["change_pct"] >= 0 else "🔴"
+            cue_parts.append(f"{icon} {name} {st['change_pct']:+.2f}%")
+    if "Singapore Straits Times" in asian_markets:
+        st = asian_markets["Singapore Straits Times"]
+        icon = "🟢" if st["change_pct"] >= 0 else "🔴"
+        cue_parts.append(f"{icon} SGX/STI {st['change_pct']:+.2f}%")
+    if cue_parts:
+        lines.append("  • " + " | ".join(cue_parts))
+
+    return lines
 
 if __name__ == "__main__":
     print("Testing market_news module...")

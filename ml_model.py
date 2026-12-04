@@ -25,7 +25,8 @@ from data_fetcher import (
     fetch_latest_ticker_features,
     fetch_historical_training_dataset,
     fetch_market_close_actuals,
-    evaluate_intraday_trade_1m
+    evaluate_intraday_trade_1m,
+    extract_entry_time_from_prediction
 )
 from database import (
     save_predictions,
@@ -172,12 +173,12 @@ class TechStockPredictor:
             if not data:
                 continue
 
-            starting_price = data['starting_price']
+            starting_price = data.get('buy_price', data['starting_price'])
             if pd.isna(starting_price) or np.isnan(starting_price):
                 continue
             starting_price = round(float(starting_price), 2)
             
-            # User requirement: All 5 stocks must be less than Rs. 500
+            # User requirement: All selected stocks must be less than Rs. 500
             if starting_price >= MAX_STOCK_PRICE or starting_price <= 0:
                 continue
 
@@ -195,6 +196,9 @@ class TechStockPredictor:
             mom1d = features.get('momentum_1d', 0)
             macd_hist = features.get('macd_hist', 0)
             ema9_diff = features.get('ema_9_diff', 0)
+            intraday_gain = data.get('intraday_gain_pct')
+            above_vwap = data.get('above_vwap')
+            entry_time = data.get('entry_time', '')
             
             # Base confidence score
             conf = 55.0
@@ -220,6 +224,17 @@ class TechStockPredictor:
             if mom1d > 0:
                 conf += 4.0
 
+            # Live intraday price confirmation when triggered during active market (e.g. 10:00 AM IST)
+            if intraday_gain is not None:
+                if intraday_gain >= 0.3 and above_vwap:
+                    conf += 4.0
+                elif intraday_gain > 0:
+                    conf += 2.0
+                elif intraday_gain <= -1.0:
+                    conf -= 8.0
+                elif intraday_gain < 0 and above_vwap is False:
+                    conf -= 4.0
+
             confidence = min(98.5, max(45.0, conf))
 
             target_gain_pct = round(max(expected_gain, DEFAULT_GAIN_TARGET_PCT), 2)
@@ -232,9 +247,18 @@ class TechStockPredictor:
             quantity = max(1, int(INVESTMENT_PER_STOCK / starting_price))
             invested_amount = round(quantity * starting_price, 2)
 
+            sig_reason = self._generate_signal_reason(features)
+            if intraday_gain is not None:
+                vwap_note = "Above VWAP" if above_vwap else "Below VWAP"
+                sig_reason = f"Live Intraday {intraday_gain:+.2f}% ({vwap_note}), {sig_reason}"
+
             results.append({
                 'ticker': ticker,
                 'starting_price': starting_price,
+                'buy_price': starting_price,
+                'entry_time': entry_time,
+                'intraday_gain_pct': intraday_gain,
+                'above_vwap': above_vwap,
                 'expected_gain_pct': target_gain_pct,
                 'target_price': target_price,
                 'stop_loss': stop_loss,
@@ -242,17 +266,21 @@ class TechStockPredictor:
                 'quantity': quantity,
                 'invested_amount': invested_amount,
                 'features': features,
-                'signal_reasons': self._generate_signal_reason(features)
+                'signal_reasons': sig_reason
             })
 
         if not results:
+            self.last_candidates = []
+            self.last_evaluated_picks = []
+            self.last_market_context = get_market_context_summary()
             return []
 
         # Sort by confidence score (highest accuracy) and expected gain % descending
         results.sort(key=lambda x: (x['confidence_score'], x['expected_gain_pct']), reverse=True)
         top_candidates = results[:12]
+        self.last_candidates = top_candidates
 
-        print("🌐 Fetching Global Market Cues (US & Singapore) and Financial News (Moneycontrol & Times of India)...")
+        print("🌐 Fetching Global Market Cues (US & Singapore) + Live Indian Market Status and Financial News...")
         market_context = get_market_context_summary()
         self.last_market_context = market_context
 
@@ -262,6 +290,7 @@ class TechStockPredictor:
 
         # Call Gemini AI to analyze global cues + news sentiment + technicals and select the Top N picks
         top_picks = analyze_and_rank_predictions_with_gemini(top_candidates, market_context)
+        self.last_evaluated_picks = market_context.get("_evaluated_picks") or top_picks or top_candidates[:TOP_N_PREDICTIONS]
 
         # Enforce that only stocks with confidence > MIN_AI_CONFIDENCE_THRESHOLD (95%) are qualified
         qualifying = [p for p in top_picks if p.get('confidence_score', 0.0) > MIN_AI_CONFIDENCE_THRESHOLD]
@@ -338,13 +367,15 @@ class TechStockPredictor:
                     existing_trade['exit_price'] = ex_exit_p
                     existing_trade['pnl_per_share'] = round(ex_exit_p - entry_price, 2)
 
-            # Replay 1m bars to verify true price action & trailing stop loss triggers
+            # Replay 1m bars from entry_time onwards to verify true price action & trailing stop loss triggers
+            entry_time = extract_entry_time_from_prediction(p, date_str)
             sim_trade = evaluate_intraday_trade_1m(
                 ticker=ticker,
                 entry_price=entry_price,
                 target_date_str=date_str,
                 target_rupees=PROFIT_TARGET_INR,
-                stop_loss_rupees=STOP_LOSS_INR
+                stop_loss_rupees=STOP_LOSS_INR,
+                entry_time=entry_time
             )
 
             # Determine final exit: prioritize verified trailing profit over an erroneous MARKET_CLOSE loss

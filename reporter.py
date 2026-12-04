@@ -13,35 +13,21 @@ def generate_morning_report_markdown(date_str: str, predictions: List[Dict[str, 
     lines.append(f"📅 *Date:* {date_str} | *NSE Intraday Trading Strategy*")
     lines.append("───────────────────────────")
     
-    # Global Cues & News Sentiment block if available
+    # Live Indian Market & Global Cues Status (GREEN / RED)
     if market_context:
-        tone = market_context.get("overall_tone", "NEUTRAL")
-        tone_badge = "🟢 BULLISH" if tone == "BULLISH" else ("🔴 BEARISH" if tone == "BEARISH" else "🟡 MIXED/NEUTRAL")
-        lines.append(f"🌐 *GLOBAL CUES (US & SINGAPORE):* {tone_badge}")
-        
-        # Format US & Singapore stats
-        us_cues = market_context.get("global_cues", {}).get("us_markets", {})
-        asian_cues = market_context.get("global_cues", {}).get("asian_markets", {})
-        
-        cue_parts = []
-        for name in ["S&P 500", "Nasdaq", "Dow Jones"]:
-            if name in us_cues:
-                st = us_cues[name]
-                s_icon = "🟢" if st['change_pct'] >= 0 else "🔴"
-                cue_parts.append(f"{s_icon} {name} {st['change_pct']:+.2f}%")
-        
-        if "Singapore Straits Times" in asian_cues:
-            st = asian_cues["Singapore Straits Times"]
-            s_icon = "🟢" if st['change_pct'] >= 0 else "🔴"
-            cue_parts.append(f"{s_icon} SGX/STI {st['change_pct']:+.2f}%")
-            
-        if cue_parts:
-            lines.append("  • " + " | ".join(cue_parts))
-            
+        from market_news import format_market_status_lines
+        status_lines = format_market_status_lines(market_context)
+        if status_lines:
+            lines.extend(status_lines)
+        else:
+            tone = market_context.get("overall_tone", "NEUTRAL")
+            tone_badge = "🟢 GREEN (BULLISH)" if tone == "BULLISH" else ("🔴 RED (BEARISH)" if tone == "BEARISH" else "🟡 MIXED/NEUTRAL")
+            lines.append(f"🌐 *MARKET STATUS:* {tone_badge}")
+
         news_items = market_context.get("news_items", [])
         if news_items:
             lines.append(f"📰 *Moneycontrol / TOI Pulse:* _{news_items[0]['title']}_")
-            
+
         lines.append("🧠 *AI Engine:* Google Gemini + Technical Ensemble Fusion")
         lines.append("───────────────────────────")
 
@@ -67,9 +53,11 @@ def generate_morning_report_markdown(date_str: str, predictions: List[Dict[str, 
         is_gemini = item.get('gemini_selected', False)
         
         conf_badge = f"{conf:.1f}% 🔥" if conf >= 85 else f"{conf:.1f}%"
+        entry_time = item.get('entry_time', '')
+        buy_label = f"Buy Price (@ {entry_time} IST)" if entry_time else "Buy Price"
 
         lines.append(f"*{rank}. {ticker}* 📈")
-        lines.append(f"  • *Entry Price:* {curr}{start_p:.2f} (< ₹500)")
+        lines.append(f"  • *{buy_label}:* {curr}{start_p:.2f} (< ₹500)")
         lines.append(f"  • *Shares Quantity:* {qty} shares")
         lines.append(f"  • *Capital Invested:* {curr}{inv_amt:,.2f}")
         lines.append(f"  • *Target Price:* {curr}{target_p:.2f} (+₹{PROFIT_TARGET_INR:.2f} ➔ Trailing SL activates)")
@@ -163,8 +151,10 @@ def generate_evening_report_markdown(date_str: str, summary: Dict[str, Any]) -> 
 
             pnl_emoji = "🟢" if stock_pnl >= 0 else "🔴"
 
+            entry_t = p.get('entry_time', '')
+            buy_lbl = f"Buy Price (@ {entry_t})" if entry_t else "Buy Price"
             lines.append(f"*{p.get('rank', 1)}. {ticker}*  {status_badge}")
-            lines.append(f"  • *Entry Price:* {curr}{start_p:.2f}  ➔  *Exit Price:* {curr}{exit_p:.2f} (Time: {exit_time})")
+            lines.append(f"  • *{buy_lbl}:* {curr}{start_p:.2f}  ➔  *Exit Price:* {curr}{exit_p:.2f} (Time: {exit_time})")
             lines.append(f"  • *Quantity Bought:* {qty} shares @ ₹25,000 allocation ({curr}{inv_amt:,.2f})")
             clean_reason = exit_reason.replace('_', ' ')
             lines.append(f"  • *Exit Reason:* _{clean_reason}_")

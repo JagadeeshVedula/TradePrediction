@@ -66,16 +66,8 @@ jobs:
           MODE="${{ steps.select_mode.outputs.mode }}"
           echo "🚀 Executing Stock AI in mode: $MODE"
           if [ "$MODE" = "full-cycle" ] || [ "$MODE" = "full_cycle" ] || [ "$MODE" = "full_pipeline" ]; then
-            # 1. Generate morning predictions (< ₹500 stocks, ₹25k allocation)
-            python main.py --mode morning --send-telegram
-            
-            # 2. Run 1-minute intraday tracking loop until 03:30 PM IST (10:00 UTC)
-            echo "⏱️ Starting 1-minute live intraday tracking loop..."
-            python main.py --mode monitor
-            
-            # 3. Generate final evening P&L report after market close
-            echo "🌆 Market session ended. Generating evening P&L report..."
-            python main.py --mode evening
+            echo "🔄 Executing Full Pipeline Cycle (Live Analysis -> 1m Intraday Tracking -> Evening P&L)..."
+            python main.py --mode full-cycle --send-telegram
           elif [ "$MODE" = "morning" ]; then
             python main.py --mode morning --send-telegram
           elif [ "$MODE" = "analysis" ] || [ "$MODE" = "gemini-analysis" ]; then

@@ -142,9 +142,13 @@ def analyze_and_rank_predictions_with_gemini(
     # Format candidates for Gemini prompt
     candidate_summary = []
     for c in candidates:
+        buy_p = c.get("buy_price", c["starting_price"])
         candidate_summary.append({
             "ticker": c["ticker"],
-            "starting_price": c["starting_price"],
+            "buy_price": buy_p,
+            "entry_time_ist": c.get("entry_time", ""),
+            "intraday_gain_pct": c.get("intraday_gain_pct"),
+            "above_vwap": c.get("above_vwap"),
             "expected_gain_pct": c.get("expected_gain_pct", 2.0),
             "rsi_14": c.get("features", {}).get("rsi_14", 50),
             "volume_ratio": c.get("features", {}).get("volume_ratio", 1.0),
@@ -153,20 +157,25 @@ def analyze_and_rank_predictions_with_gemini(
             "recent_news": c.get("recent_news", [])
         })
 
+    ind_status = market_context.get("indian_status", "NEUTRAL")
+    ind_avg = market_context.get("indian_avg_pct", 0.0)
+    glob_status = market_context.get("global_status", "NEUTRAL")
+    glob_avg = market_context.get("global_avg_pct", 0.0)
+
     prompt = f"""
 You are an elite Wall Street & Dalal Street Quantitative Market Strategist and AI Trading Engine.
-Your task is to select the TOP {TOP_N_PREDICTIONS} INDIAN STOCKS (< ₹500) with the HIGHEST CONFIDENCE AND ACCURACY for intraday trading today on the National Stock Exchange (NSE).
+Your task is to select the TOP {TOP_N_PREDICTIONS} INDIAN STOCKS (< ₹500) with the HIGHEST CONFIDENCE AND ACCURACY for intraday trading today on the National Stock Exchange (NSE), evaluated right now at the live buy price (`buy_price`).
 
 ### INTRADAY TRADING STRATEGY RULES:
-- Universe: All stocks must be priced under ₹500.
-- Assumed Capital Allocation: ₹25,000 per stock.
+- Universe: All stocks must have live `buy_price` under ₹500.
+- Assumed Capital Allocation: ₹25,000 per stock (entered at the current live `buy_price`, NOT yesterday's close or morning open).
 - Exit Strategy:
   * Pre-10:00 AM IST: Early target profit exit at +₹10.00 gain per share.
-  * Post-10:00 AM IST: Target at +₹{PROFIT_TARGET_INR:.2f} gain per share; upon reaching target, Stop-Loss is pushed to +₹2 (locking +₹1 profit) and trails +₹1 for every +₹1 increase in stock price. Initial Stop-Loss is -₹{STOP_LOSS_INR:.2f} per share.
+  * Post-10:00 AM IST: Target at +₹{PROFIT_TARGET_INR:.2f} gain per share above `buy_price`; upon reaching target, Stop-Loss is pushed to +₹2 (locking +₹1 profit) and trails +₹1 for every +₹1 increase in stock price. Initial Stop-Loss is -₹{STOP_LOSS_INR:.2f} per share.
 
-### GLOBAL MARKET CUES (US & SINGAPORE / ASIA):
+### LIVE MARKET STATUS (INDIAN & GLOBAL CUES):
+Indian Market Status: {ind_status} ({ind_avg:+.2f}%) | Global Cues Status: {glob_status} ({glob_avg:+.2f}%) | Overall Tone: {market_context.get("overall_tone", "NEUTRAL")}
 {market_context.get("summary_text", "US and Asian indices mixed.")}
-Overall Global Tone: {market_context.get("overall_tone", "NEUTRAL")}
 
 ### DOMESTIC FINANCIAL NEWS (MONEYCONTROL & TIMES OF INDIA):
 {market_context.get("formatted_news_text", "No breaking headlines.")}
@@ -224,7 +233,8 @@ Return ONLY a valid JSON array of exactly {TOP_N_PREDICTIONS} objects in this st
             if not base_cand:
                 continue
 
-            start_p = base_cand["starting_price"]
+            start_p = base_cand.get("buy_price", base_cand["starting_price"])
+            entry_t = base_cand.get("entry_time", "")
             conf = float(item.get("confidence_score", base_cand.get("confidence_score", 85.0)))
             reasons = item.get("signal_reasons") or base_cand.get("signal_reasons", "Strong Bullish Catalyst")
             catalyst = item.get("catalyst", "")
@@ -232,7 +242,7 @@ Return ONLY a valid JSON array of exactly {TOP_N_PREDICTIONS} objects in this st
                 reasons = f"⚡ {catalyst} | {reasons}"
 
             exp_gain = float(item.get("expected_gain_pct", base_cand.get("expected_gain_pct", 2.0)))
-            qty = base_cand.get("quantity", max(1, int(INVESTMENT_PER_STOCK / start_p)))
+            qty = max(1, int(INVESTMENT_PER_STOCK / start_p)) if start_p > 0 else base_cand.get("quantity", 0)
             inv_amt = round(qty * start_p, 2)
             sel_basis = item.get("selection_basis") or f"Bullish technical indicators aligned with {catalyst or 'sectoral momentum'}."
             news_imp = item.get("news_impact") or ("; ".join(base_cand.get("recent_news", [])) if base_cand.get("recent_news") else "Benefiting from positive broader market sentiment.")
@@ -241,6 +251,8 @@ Return ONLY a valid JSON array of exactly {TOP_N_PREDICTIONS} objects in this st
                 "rank": len(final_picks) + 1,
                 "ticker": ticker,
                 "starting_price": start_p,
+                "buy_price": start_p,
+                "entry_time": entry_t,
                 "expected_gain_pct": round(exp_gain, 2),
                 "target_price": round(start_p + PROFIT_TARGET_INR, 2),
                 "stop_loss": round(start_p - STOP_LOSS_INR, 2),
@@ -253,6 +265,9 @@ Return ONLY a valid JSON array of exactly {TOP_N_PREDICTIONS} objects in this st
                 "catalyst": catalyst,
                 "gemini_selected": True
             })
+
+        if isinstance(market_context, dict):
+            market_context["_evaluated_picks"] = final_picks
 
         qualifying_picks = [p for p in final_picks if p.get("confidence_score", 0.0) > MIN_AI_CONFIDENCE_THRESHOLD]
         if len(qualifying_picks) >= TOP_N_PREDICTIONS:
@@ -295,8 +310,124 @@ def _fallback_quantitative_ranking(
         item_copy["signal_reasons"] = reasons
         top_picks.append(item_copy)
 
+    if isinstance(market_context, dict):
+        market_context["_evaluated_picks"] = top_picks
+
     qualifying = [p for p in top_picks if p.get("confidence_score", 0.0) > MIN_AI_CONFIDENCE_THRESHOLD]
     return qualifying[:TOP_N_PREDICTIONS] if len(qualifying) >= TOP_N_PREDICTIONS else qualifying
+
+
+def generate_unconfident_market_analysis_markdown(
+    date_str: str,
+    market_context: Optional[Dict[str, Any]] = None,
+    evaluated_picks: Optional[List[Dict[str, Any]]] = None,
+    candidates: Optional[List[Dict[str, Any]]] = None,
+    saved_notes: str = ""
+) -> str:
+    """
+    Build a detailed alert when AI is not confident (< 2 stocks > 95% confidence):
+    Includes exact 'AI is not confident for todays market' alert,
+    Indian & Global Market Status (GREEN / RED), and Gemini AI market & candidate analysis.
+    """
+    import datetime
+    from zoneinfo import ZoneInfo
+    from market_news import get_market_context_summary, format_market_status_lines
+
+    if not market_context:
+        market_context = get_market_context_summary()
+
+    now_ist_str = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%H:%M IST")
+    evaluated = evaluated_picks or market_context.get("_evaluated_picks") or []
+    screened = evaluated if evaluated else (candidates[:4] if candidates else [])
+
+    lines = []
+    lines.append(f"⚠️ *AI Trading Alert ({date_str} @ {now_ist_str}):*")
+    lines.append("🛡️ *AI is not confident for todays market.*")
+    lines.append(f"No {TOP_N_PREDICTIONS} stocks met the required >{MIN_AI_CONFIDENCE_THRESHOLD:.0f}% confidence threshold for intraday trading.")
+    lines.append("💰 Capital is 100% preserved. No trades recommended today.")
+    lines.append("───────────────────────────")
+
+    # Section 1: Market Status (GREEN / RED)
+    status_lines = format_market_status_lines(market_context)
+    if status_lines:
+        lines.append("📊 *MARKET STATUS (GREEN / RED):*")
+        lines.extend(status_lines)
+    else:
+        tone = market_context.get("overall_tone", "NEUTRAL")
+        tone_badge = "🟢 GREEN (BULLISH)" if tone == "BULLISH" else ("🔴 RED (BEARISH)" if tone == "BEARISH" else "🟡 MIXED/NEUTRAL")
+        lines.append(f"📊 *MARKET STATUS:* {tone_badge}")
+
+    news_items = market_context.get("news_items", [])
+    if news_items:
+        lines.append(f"📰 *Top Headline:* _{news_items[0]['title']}_")
+    lines.append("───────────────────────────")
+
+    # Section 2: Gemini AI Market & Risk Analysis
+    lines.append("🧠 *GEMINI AI MARKET ANALYSIS:*")
+    gemini_verdict = ""
+    api_key = get_gemini_api_key()
+    if is_gemini_configured():
+        cand_brief = [
+            {
+                "ticker": c.get("ticker"),
+                "buy_price": c.get("buy_price", c.get("starting_price")),
+                "confidence_score": c.get("confidence_score"),
+                "intraday_gain_pct": c.get("intraday_gain_pct"),
+                "signal_reasons": c.get("signal_reasons", "")
+            }
+            for c in screened[:4]
+        ]
+        prompt = f"""
+You are an elite NSE Quantitative Strategist. No {TOP_N_PREDICTIONS} stocks under ₹500 met the strict >{MIN_AI_CONFIDENCE_THRESHOLD:.0f}% confidence threshold on {date_str} ({now_ist_str}).
+Summarize in 3 crisp bullet points WHY the AI is cautious/not confident right now:
+1. Live Market Status Assessment (Indian Nifty/Sensex Green/Red & Global Cues)
+2. Top Screened Candidates Risk Assessment (why their technicals/momentum/news fell short of >95% conviction)
+3. Capital Preservation Verdict for today
+
+MARKET SUMMARY:
+Indian Status: {market_context.get('indian_status', 'NEUTRAL')} ({market_context.get('indian_avg_pct', 0.0):+.2f}%)
+Global Status: {market_context.get('global_status', 'NEUTRAL')} ({market_context.get('global_avg_pct', 0.0):+.2f}%)
+{market_context.get('summary_text', '')}
+
+NEWS:
+{market_context.get('formatted_news_text', 'No major breaking news.')}
+
+TOP SCREENED STOCKS (< ₹500):
+{json.dumps(cand_brief, indent=2)}
+
+Return clean bullet text only (no JSON, max 120 words).
+"""
+        resp = _call_gemini_api(prompt, api_key)
+        if resp:
+            gemini_verdict = resp.strip()
+
+    if not gemini_verdict:
+        if saved_notes and "Threshold" not in saved_notes and len(saved_notes) > 40:
+            gemini_verdict = saved_notes
+        else:
+            ind_s = market_context.get("indian_status", "NEUTRAL")
+            ind_p = market_context.get("indian_avg_pct", 0.0)
+            glob_s = market_context.get("global_status", "NEUTRAL")
+            glob_p = market_context.get("global_avg_pct", 0.0)
+            gemini_verdict = (
+                f"• *Market Sentiment:* Indian markets are *{ind_s}* ({ind_p:+.2f}%) while global cues are *{glob_s}* ({glob_p:+.2f}%).\n"
+                f"• *Conviction Gap:* Screened stocks under ₹500 lacked sufficient breakout alignment (volume surge + intraday VWAP strength + trend confluence) to guarantee the +₹{PROFIT_TARGET_INR:.2f} target without risking the -₹{STOP_LOSS_INR:.2f} stop loss.\n"
+                f"• *Action:* Preserving 100% capital rather than forcing low-conviction trades."
+            )
+
+    lines.append(gemini_verdict)
+
+    if screened:
+        lines.append("")
+        lines.append("📋 *Top Screened Stocks Evaluated (< ₹500):*")
+        for c in screened[:3]:
+            t = c.get("ticker", "")
+            p_val = c.get("buy_price", c.get("starting_price", 0.0))
+            conf = c.get("confidence_score", 0.0)
+            reason = c.get("selection_basis") or c.get("signal_reasons") or "Insufficient breakout confluence"
+            lines.append(f"  • *{t}* @ ₹{p_val:.2f} — Confidence: {conf:.1f}% (< {MIN_AI_CONFIDENCE_THRESHOLD:.0f}%) | _{reason}_")
+
+    return "\n".join(lines)
 
 def generate_macro_briefing_markdown(market_context: Dict[str, Any]) -> str:
     """Generate clean macro briefing summary for reports and Telegram."""
@@ -338,15 +469,18 @@ def generate_gemini_analysis_markdown(
     lines.append(f"📅 *Date:* `{date_str}` | *Universe:* Indian Stocks (< ₹500)")
     lines.append("───────────────────────────")
 
-    # Section 1: Global Market Cues & Macro Tone
-    tone = market_context.get("overall_tone", "NEUTRAL")
-    tone_emoji = "🟢 BULLISH" if tone == "BULLISH" else ("🔴 BEARISH" if tone == "BEARISH" else "🟡 MIXED / NEUTRAL")
-    lines.append(f"🌐 *GLOBAL CUES & PRE-MARKET MACRO TONE:* {tone_emoji}")
-    cues_summary = market_context.get("summary_text", "")
-    if cues_summary:
-        lines.append(cues_summary)
+    # Section 1: Live Indian & Global Market Status (GREEN / RED)
+    from market_news import format_market_status_lines
+    status_lines = format_market_status_lines(market_context)
+    if status_lines:
+        lines.extend(status_lines)
     else:
-        lines.append("US & Asian indices mixed; domestic liquidity positive.")
+        tone = market_context.get("overall_tone", "NEUTRAL")
+        tone_emoji = "🟢 GREEN (BULLISH)" if tone == "BULLISH" else ("🔴 RED (BEARISH)" if tone == "BEARISH" else "🟡 MIXED / NEUTRAL")
+        lines.append(f"🌐 *MARKET STATUS:* {tone_emoji}")
+        cues_summary = market_context.get("summary_text", "")
+        if cues_summary:
+            lines.append(cues_summary)
     lines.append("")
 
     # Section 2: Domestic Financial News Landscape
@@ -380,9 +514,11 @@ def generate_gemini_analysis_markdown(
         catalyst = p.get('catalyst') or ""
 
         conf_badge = f"🔥 *{conf:.1f}% Conviction*" if conf >= 90 else f"⭐ *{conf:.1f}% Conviction*"
+        entry_t = p.get('entry_time', '')
+        buy_label = f"Buy Price (@ {entry_t} IST)" if entry_t else "Buy Price"
 
         lines.append(f"{rank_icon} *{ticker}*  {conf_badge}")
-        lines.append(f"  • *Key Metrics:* Entry: ₹{start_p:.2f} | Target: ₹{target_p:.2f} (+₹{PROFIT_TARGET_INR:.2f}) | Initial SL: ₹{stop_l:.2f}")
+        lines.append(f"  • *Key Metrics:* {buy_label}: ₹{start_p:.2f} | Target: ₹{target_p:.2f} (+₹{PROFIT_TARGET_INR:.2f}) | Initial SL: ₹{stop_l:.2f}")
         lines.append(f"  • *Position Size:* {qty} shares (Allocated: ₹{inv_amt:,.2f} | Exp. Gain: +{exp_gain:.2f}%)")
         if catalyst:
             lines.append(f"  • ⚡ *Primary Catalyst:* _{catalyst}_")
@@ -447,11 +583,10 @@ def run_gemini_deep_analysis(date_str: Optional[str] = None) -> str:
     if not predictions:
         session_status = get_daily_session_status(date_str)
         if session_status and session_status.get('status') == 'AI_UNCONFIDENT':
-            return (
-                f"⚠️ *Google Gemini AI Deep Analysis ({date_str}):*\n"
-                f"🛡️ *AI is not confident for todays market.*\n"
-                f"No 2 stocks met the required >{MIN_AI_CONFIDENCE_THRESHOLD:.0f}% confidence threshold for intraday trading. "
-                f"Capital is 100% preserved and no trades are recommended."
+            return generate_unconfident_market_analysis_markdown(
+                date_str,
+                market_context=get_market_context_summary(),
+                saved_notes=session_status.get('notes', '')
             )
         return (
             f"⚠️ *Google Gemini AI Deep Analysis ({date_str}):*\n"
@@ -461,11 +596,10 @@ def run_gemini_deep_analysis(date_str: Optional[str] = None) -> str:
 
     # If predictions exist for date, check if they meet confidence threshold
     if predictions and len(predictions) < TOP_N_PREDICTIONS:
-        return (
-            f"⚠️ *Google Gemini AI Deep Analysis ({date_str}):*\n"
-            f"🛡️ *AI is not confident for todays market.*\n"
-            f"No 2 stocks met the required >{MIN_AI_CONFIDENCE_THRESHOLD:.0f}% confidence threshold for intraday trading. "
-            f"Capital is 100% preserved and no trades are recommended."
+        return generate_unconfident_market_analysis_markdown(
+            date_str,
+            market_context=get_market_context_summary(),
+            evaluated_picks=predictions
         )
 
     market_context = get_market_context_summary()

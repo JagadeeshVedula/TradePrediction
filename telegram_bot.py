@@ -9,6 +9,7 @@ from typing import Optional, List, Dict, Any
 from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, GEMINI_MODEL, PROFIT_TARGET_INR, STOP_LOSS_INR, TRAILING_SL_PUSH_INR, TRAILING_SL_STEP_INR
 from pipeline_state import is_pipeline_enabled, set_pipeline_state, get_pipeline_status_text
 from gemini_analyzer import is_gemini_configured, get_gemini_api_key
+from market_calendar import is_market_holiday, format_market_holiday_message, get_next_trading_day
 
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
@@ -193,6 +194,10 @@ def _execute_morning_command(chat_id: str, force: bool = False):
     from database import get_predictions_by_date
     from config import TOP_N_PREDICTIONS
     date_str = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")
+    holiday, _ = is_market_holiday(date_str)
+    if holiday:
+        send_telegram_message(format_market_holiday_message(date_str), target_chat_id=chat_id)
+        return
     existing = get_predictions_by_date(date_str)
     if existing and len(existing) >= TOP_N_PREDICTIONS and not force:
         tickers_str = ", ".join([p.get('ticker', '') for p in existing])
@@ -221,6 +226,10 @@ def _execute_full_cycle_command(chat_id: str, force: bool = False):
     from database import get_predictions_by_date
     from config import TOP_N_PREDICTIONS
     date_str = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")
+    holiday, _ = is_market_holiday(date_str)
+    if holiday:
+        send_telegram_message(format_market_holiday_message(date_str), target_chat_id=chat_id)
+        return
     existing = get_predictions_by_date(date_str) if not force else None
     if existing and len(existing) >= TOP_N_PREDICTIONS and not force:
         tickers_str = ", ".join([p.get('ticker', '') for p in existing])
@@ -254,6 +263,10 @@ def _execute_evening_command(chat_id: str):
     import main
     from zoneinfo import ZoneInfo
     date_str = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")
+    holiday, _ = is_market_holiday(date_str)
+    if holiday:
+        send_telegram_message(format_market_holiday_message(date_str), target_chat_id=chat_id)
+        return
     send_telegram_message(
         f"⏳ *Generating Evening P&L Report for {date_str}...*\n"
         f"📊 Evaluating 1-minute intraday price action per share (+₹{PROFIT_TARGET_INR:g} expected target with +₹{TRAILING_SL_PUSH_INR:g} SL push & +₹{TRAILING_SL_STEP_INR:g} Trailing SL / -₹{STOP_LOSS_INR:g} initial SL) and retraining AI model...",
@@ -292,6 +305,10 @@ def _execute_analysis_command(chat_id: str):
     from gemini_analyzer import run_gemini_deep_analysis
     from zoneinfo import ZoneInfo
     date_str = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")
+    holiday, _ = is_market_holiday(date_str)
+    if holiday:
+        send_telegram_message(format_market_holiday_message(date_str), target_chat_id=chat_id)
+        return
     send_telegram_message(
         f"🧠 *Fetching Google Gemini AI Deep Stock Analysis for {date_str}...* 🔍\n"
         f"───────────────────────────\n"
@@ -407,7 +424,13 @@ def handle_telegram_message(msg: dict):
     elif cmd == "/status":
         from zoneinfo import ZoneInfo
         ist_now = datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
-        is_weekday = ist_now.weekday() < 5
+        today_str = ist_now.strftime("%Y-%m-%d")
+        holiday, holiday_reason = is_market_holiday(today_str)
+        if holiday:
+            next_open = get_next_trading_day(today_str).strftime("%A, %d %b %Y")
+            market_day_str = f"No — Market Holiday ({holiday_reason}) | Reopens {next_open}"
+        else:
+            market_day_str = "Yes (Trading Day)"
         pipeline_status = get_pipeline_status_text()
         
         gemini_ready = is_gemini_configured()
@@ -417,7 +440,7 @@ def handle_telegram_message(msg: dict):
             f"📊 *SYSTEM STATUS & PIPELINE OVERVIEW*\n"
             f"───────────────────────────\n"
             f"📅 *Current IST Time:* {ist_now.strftime('%Y-%m-%d %H:%M:%S IST')}\n"
-            f"🏛️ *Market Day:* {'Yes (Weekday)' if is_weekday else 'No (Weekend)'}\n\n"
+            f"🏛️ *Market Day:* {market_day_str}\n\n"
             f"{pipeline_status}\n\n"
             f"🧠 *Google Gemini AI:* {gemini_badge}\n"
             f"🎯 *Universe:* Top Indian Stocks < ₹500 (Assumed ₹25k Allocation per Stock)\n"

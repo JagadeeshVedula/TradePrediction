@@ -20,6 +20,7 @@ from data_fetcher import (
     evaluate_intraday_trade_1m, extract_entry_time_from_prediction
 )
 from telegram_bot import send_telegram_message
+from market_calendar import is_market_holiday, format_market_holiday_message
 
 def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, single_pass: bool = False):
     """
@@ -41,6 +42,10 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
     print(f"⏱️ Starting 1-Minute Intraday Stock Tracker for {date_str}...")
     predictions = get_predictions_by_date(date_str)
     if not predictions:
+        holiday, _ = is_market_holiday(date_str)
+        if holiday:
+            print(format_market_holiday_message(date_str))
+            return
         print(f"⚠️ No morning predictions found for date {date_str}. Please run morning mode first.")
         return
 

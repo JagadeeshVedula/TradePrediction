@@ -17,6 +17,7 @@ from reporter import generate_morning_report_markdown, generate_evening_report_m
 from database import save_predictions, get_predictions_by_date, save_outcomes, get_outcomes_by_date
 from ml_model import TechStockPredictor
 from main import run_morning_mode, run_evening_mode, run_full_cycle_mode
+from market_calendar import is_market_holiday, get_next_trading_day, format_market_holiday_message
 
 class TestTrailingStopLossAndPipeline(unittest.TestCase):
 
@@ -758,6 +759,60 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
         self.assertIn("GEMINI AI MARKET ANALYSIS", report)
         self.assertIn("Indian markets are trading in RED", report)
         self.assertIn("TATASTEEL.NS", report)
+
+    def test_holiday_detection_and_next_trading_day(self):
+        """
+        Verify stock market holiday detection (weekends + official NSE weekday holidays)
+        and next trading day calculation.
+        """
+        # Weekend Saturday 2026-12-05 -> reopens Monday 2026-12-07
+        is_hol_sat, reason_sat = is_market_holiday("2026-12-05", check_live=False)
+        self.assertTrue(is_hol_sat)
+        self.assertIn("Saturday", reason_sat)
+        self.assertEqual(get_next_trading_day("2026-12-05", check_live=False), datetime.date(2026, 12, 7))
+
+        # Christmas Friday 2026-12-25 -> skips Sat/Sun -> reopens Monday 2026-12-28
+        is_hol_xmas, reason_xmas = is_market_holiday("2026-12-25", check_live=False)
+        self.assertTrue(is_hol_xmas)
+        self.assertEqual(reason_xmas, "Christmas")
+        self.assertEqual(get_next_trading_day("2026-12-25", check_live=False), datetime.date(2026, 12, 28))
+
+        # Regular trading Monday 2026-12-07 -> not a holiday
+        is_hol_mon, reason_mon = is_market_holiday("2026-12-07", check_live=False)
+        self.assertFalse(is_hol_mon)
+        self.assertIsNone(reason_mon)
+
+        msg = format_market_holiday_message("2026-12-25", check_live=False)
+        self.assertIn("stock market holiday", msg)
+        self.assertIn("Christmas", msg)
+        self.assertIn("Monday, 28 Dec 2026", msg)
+
+    def test_pipeline_modes_respond_with_holiday_alert(self):
+        """
+        Verify that triggering morning, full-cycle, evening, or analysis on a holiday
+        responds immediately with the stock market holiday + reopen date alert.
+        """
+        from gemini_analyzer import run_gemini_deep_analysis
+
+        with patch('market_calendar.fetch_nse_holidays_live', return_value={}):
+            with patch('main.get_predictions_by_date', return_value=[]):
+                with patch('main.get_outcomes_by_date', return_value=[]):
+                    with patch.object(TechStockPredictor, 'predict_top_5_gainers') as mock_predict:
+                        res_morning = run_morning_mode("2026-12-25", send_telegram=False, force=True)
+                        res_full = run_full_cycle_mode("2026-12-25", send_telegram=False, force=True)
+                        res_evening = run_evening_mode("2026-12-05", send_telegram=False)
+                        mock_predict.assert_not_called()
+
+            res_analysis = run_gemini_deep_analysis("2026-12-25")
+
+        self.assertIn("stock market holiday", res_morning)
+        self.assertIn("Monday, 28 Dec 2026", res_morning)
+        self.assertIn("stock market holiday", res_full)
+        self.assertIn("Monday, 28 Dec 2026", res_full)
+        self.assertIn("stock market holiday", res_evening)
+        self.assertIn("Monday, 07 Dec 2026", res_evening)
+        self.assertIn("stock market holiday", res_analysis)
+        self.assertIn("Monday, 28 Dec 2026", res_analysis)
 
 if __name__ == '__main__':
     unittest.main()

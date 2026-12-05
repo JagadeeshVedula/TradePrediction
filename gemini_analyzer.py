@@ -581,8 +581,9 @@ def run_gemini_deep_analysis(date_str: Optional[str] = None) -> str:
                 'signal_reasons': 'Morning Intraday Selection'
             })
 
-    # 3. Only if BOTH predictions and outcomes are empty, check if session was marked AI_UNCONFIDENT
+    # 3. Only if BOTH predictions and outcomes are empty, check if session was marked AI_UNCONFIDENT or market holiday
     if not predictions:
+        from market_calendar import is_market_holiday, format_market_holiday_message
         session_status = get_daily_session_status(date_str)
         if session_status and session_status.get('status') == 'AI_UNCONFIDENT':
             return generate_unconfident_market_analysis_markdown(
@@ -590,6 +591,9 @@ def run_gemini_deep_analysis(date_str: Optional[str] = None) -> str:
                 market_context=get_market_context_summary(),
                 saved_notes=session_status.get('notes', '')
             )
+        holiday, _ = is_market_holiday(date_str)
+        if holiday:
+            return format_market_holiday_message(date_str)
         return (
             f"⚠️ *Google Gemini AI Deep Analysis ({date_str}):*\n"
             f"No morning predictions recorded in database for {date_str}. "

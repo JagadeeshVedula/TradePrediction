@@ -10,13 +10,14 @@ if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8')
 
 from config import DEFAULT_TECH_TICKERS, TOP_N_PREDICTIONS, MIN_AI_CONFIDENCE_THRESHOLD
-from database import init_db, save_predictions, save_outcomes, get_predictions_by_date, set_daily_session_status, get_daily_session_status
+from database import init_db, save_predictions, save_outcomes, get_predictions_by_date, get_outcomes_by_date, set_daily_session_status, get_daily_session_status
 
 from ml_model import TechStockPredictor
 from reporter import generate_morning_report_markdown, generate_evening_report_markdown
 from telegram_bot import send_telegram_message, test_telegram_connection, get_telegram_chat_ids
 from intraday_tracker import run_intraday_1m_tracker
 from market_news import get_market_context_summary
+from market_calendar import is_market_holiday, format_market_holiday_message
 from gemini_analyzer import generate_unconfident_market_analysis_markdown
 
 def parse_args():
@@ -71,6 +72,16 @@ def run_morning_mode(date_str: str, send_telegram: bool = False, target_chat_id:
                 send_telegram_message(report, target_chat_id=target_chat_id)
             return report
 
+    # Halt immediately on stock market holidays (weekends & NSE exchange holidays)
+    holiday, _ = is_market_holiday(date_str)
+    if holiday:
+        msg = format_market_holiday_message(date_str)
+        print("\n" + msg + "\n")
+        if send_telegram:
+            print("📤 Sending Holiday Alert to Telegram Channel...")
+            send_telegram_message(msg, target_chat_id=target_chat_id)
+        return msg
+
     predictor = TechStockPredictor()
     top_picks = predictor.predict_top_5_gainers(DEFAULT_TECH_TICKERS)
     if not top_picks or len(top_picks) < TOP_N_PREDICTIONS:
@@ -123,6 +134,15 @@ def run_morning_mode(date_str: str, send_telegram: bool = False, target_chat_id:
 def run_evening_mode(date_str: str, send_telegram: bool = True, target_chat_id: Optional[str] = None):
     print(f"🌆 Running Evening Post-Market Close Analysis & ML Retraining for {date_str}...")
     init_db()
+    holiday, _ = is_market_holiday(date_str)
+    if holiday and not get_predictions_by_date(date_str) and not get_outcomes_by_date(date_str):
+        msg = format_market_holiday_message(date_str)
+        print("\n" + msg + "\n")
+        if send_telegram:
+            print("📤 Sending Holiday Alert to Telegram Channel...")
+            send_telegram_message(msg, target_chat_id=target_chat_id)
+        return msg
+
     predictor = TechStockPredictor()
 
     summary = predictor.retrain_evening_feedback_loop(date_str, DEFAULT_TECH_TICKERS)
@@ -185,6 +205,15 @@ def run_full_cycle_mode(date_str: str, send_telegram: bool = True, target_chat_i
         print(f"📌 Phase 1: Reusing existing Top {len(existing)} morning predictions recorded for {date_str}.")
         morning_res = generate_morning_report_markdown(date_str, existing, market_context=get_market_context_summary())
     else:
+        holiday, _ = is_market_holiday(date_str)
+        if holiday:
+            msg = format_market_holiday_message(date_str)
+            print("\n" + msg + "\n")
+            if send_telegram:
+                print("📤 Sending Holiday Alert to Telegram Channel...")
+                send_telegram_message(msg, target_chat_id=target_chat_id)
+            return msg
+
         morning_res = run_morning_mode(date_str, send_telegram=send_telegram, target_chat_id=target_chat_id, force=force)
         if morning_res and "AI is not confident" in str(morning_res):
             print(f"🛑 Halting full cycle for {date_str}: AI is not confident for today's market. Capital preserved.")

@@ -21,9 +21,72 @@ from main import run_morning_mode, run_evening_mode, run_full_cycle_mode
 class TestTrailingStopLossAndPipeline(unittest.TestCase):
 
     def test_top_n_is_2_and_threshold_95(self):
-        """Verify Top 2 picks and >95% confidence threshold configuration."""
+        """Verify Top 2 picks, >95% confidence threshold, and +1 target / +1 trailing SL config."""
         self.assertEqual(TOP_N_PREDICTIONS, 2)
         self.assertEqual(MIN_AI_CONFIDENCE_THRESHOLD, 95.0)
+        self.assertEqual(PROFIT_TARGET_INR, 1.0)
+        self.assertEqual(STOP_LOSS_INR, 1.0)
+        self.assertEqual(TRAILING_SL_PUSH_INR, 1.0)
+        self.assertEqual(TRAILING_SL_STEP_INR, 1.0)
+
+    def test_plus_1_trailing_sl_user_example_88_to_89_to_90(self):
+        """
+        Verify exact user example:
+        Buy @ 88, Initial SL @ 87, Initial Expected @ 89.
+        When stock reaches 89 -> Expected becomes 90 and SL is pushed +1 to 88.
+        When stock reaches 90 -> Expected becomes 91 and SL moves +1 to 89 (+1 profit locked).
+        When price pulls back to 89 -> Exits at 89 (+1/share profit).
+        """
+        ist = ZoneInfo("Asia/Kolkata")
+        target_date_str = "2026-12-05"
+        timestamps = [
+            datetime.datetime(2026, 12, 5, 10, 5, tzinfo=ist),   # Reaches 89 -> SL pushed 87->88, next expected=90
+            datetime.datetime(2026, 12, 5, 10, 15, tzinfo=ist),  # Reaches 90 -> SL pushed 88->89, next expected=91
+            datetime.datetime(2026, 12, 5, 10, 25, tzinfo=ist),  # Pulls back to 88.9 -> Hits trailing SL 89
+            datetime.datetime(2026, 12, 5, 15, 29, tzinfo=ist),
+        ]
+        mock_df = pd.DataFrame({
+            'Open':  [88.0, 89.2, 89.8, 86.0],
+            'High':  [89.0, 90.0, 89.9, 86.5],
+            'Low':   [87.8, 89.1, 88.8, 85.5],
+            'Close': [89.0, 89.8, 88.9, 86.0]
+        }, index=timestamps)
+
+        with patch('data_fetcher.fetch_intraday_1m_data', return_value=mock_df):
+            result = evaluate_intraday_trade_1m(
+                ticker="TEST88.NS",
+                entry_price=88.0,
+                target_date_str=target_date_str
+            )
+
+        self.assertIn("TARGET_MET_TRAILING_STOP", result['exit_reason'])
+        self.assertEqual(result['exit_price'], 89.0)
+        self.assertEqual(result['pnl_per_share'], 1.0)
+        self.assertEqual(result['exit_time'], "10:25")
+
+        # Also test pullback immediately after hitting 89 (before reaching 90) exits at SL=88 (breakeven, NOT 87)
+        timestamps_b = [
+            datetime.datetime(2026, 12, 5, 10, 5, tzinfo=ist),   # Hits 89 -> SL moves 87->88
+            datetime.datetime(2026, 12, 5, 10, 15, tzinfo=ist),  # Drops to 87.9 -> Exits at trailed SL 88
+            datetime.datetime(2026, 12, 5, 15, 29, tzinfo=ist),
+        ]
+        mock_df_b = pd.DataFrame({
+            'Open':  [88.0, 88.8, 86.0],
+            'High':  [89.0, 88.9, 86.5],
+            'Low':   [87.8, 87.9, 85.5],
+            'Close': [88.9, 88.0, 86.0]
+        }, index=timestamps_b)
+
+        with patch('data_fetcher.fetch_intraday_1m_data', return_value=mock_df_b):
+            result_b = evaluate_intraday_trade_1m(
+                ticker="TEST88.NS",
+                entry_price=88.0,
+                target_date_str=target_date_str
+            )
+
+        self.assertIn("TARGET_MET_TRAILING_STOP", result_b['exit_reason'])
+        self.assertEqual(result_b['exit_price'], 88.0)
+        self.assertEqual(result_b['pnl_per_share'], 0.0)
 
     def test_trailing_stop_loss_profit_locked(self):
         """
@@ -610,15 +673,15 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
         timestamps = [
             datetime.datetime(2026, 11, 4, 9, 20, tzinfo=ist),   # Pre-entry spike to 415 (must ignore!)
             datetime.datetime(2026, 11, 4, 9, 45, tzinfo=ist),   # Pre-entry dip to 398 (must ignore!)
-            datetime.datetime(2026, 11, 4, 10, 5, tzinfo=ist),   # Entry active: rises slightly
-            datetime.datetime(2026, 11, 4, 10, 20, tzinfo=ist),  # Hits 407 (+2 target) -> SL moves to 406
+            datetime.datetime(2026, 11, 4, 10, 5, tzinfo=ist),   # Entry active: hits 406 (+1 target) -> SL pushed 404->405
+            datetime.datetime(2026, 11, 4, 10, 20, tzinfo=ist),  # Reaches 407 -> SL moves to 406 (stays above 406)
             datetime.datetime(2026, 11, 4, 10, 35, tzinfo=ist),  # Pullback hits trailing SL 406
             datetime.datetime(2026, 11, 4, 15, 29, tzinfo=ist),
         ]
         mock_df = pd.DataFrame({
-            'Open':  [400.0, 412.0, 405.0, 406.0, 407.0, 404.0],
+            'Open':  [400.0, 412.0, 405.0, 406.5, 407.0, 404.0],
             'High':  [415.0, 412.0, 406.2, 407.5, 407.2, 404.5],
-            'Low':   [399.0, 398.0, 404.8, 405.8, 405.5, 403.5],
+            'Low':   [399.0, 398.0, 404.8, 406.1, 405.5, 403.5],
             'Close': [412.0, 404.5, 406.0, 407.2, 405.8, 404.0]
         }, index=timestamps)
 

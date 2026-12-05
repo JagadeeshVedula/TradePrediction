@@ -1,6 +1,6 @@
 from typing import List, Dict, Any, Optional
 
-from config import PROFIT_TARGET_INR, STOP_LOSS_INR
+from config import PROFIT_TARGET_INR, STOP_LOSS_INR, TRAILING_SL_PUSH_INR, TRAILING_SL_STEP_INR
 
 def _get_curr_symbol(ticker: str) -> str:
     """Return ₹ for Indian stocks (default currency)."""
@@ -32,7 +32,7 @@ def generate_morning_report_markdown(date_str: str, predictions: List[Dict[str, 
         lines.append("───────────────────────────")
 
     lines.append(f"💼 *Investment Rules:* Assumed ₹25,000 on each stock (Total: ₹{25000 * len(predictions):,})")
-    lines.append(f"🎯 *Exit Strategy:* Pre-10:00 AM Sell on +₹10.00 | Post-10:00 AM Target +₹{PROFIT_TARGET_INR:.2f} (Trailing SL: +₹2 push on target, then +₹1 per +₹1 rise) / Stop Loss -₹{STOP_LOSS_INR:.2f}")
+    lines.append(f"🎯 *Exit Strategy:* Pre-10:00 AM Sell on +₹10.00 | Post-10:00 AM Expected +₹{PROFIT_TARGET_INR:.2f} (Trailing SL: +₹{TRAILING_SL_PUSH_INR:.2f} push when target reached, then +₹{TRAILING_SL_STEP_INR:.2f} per +₹1 rise) / Initial SL -₹{STOP_LOSS_INR:.2f}")
     lines.append("───────────────────────────")
     lines.append("")
 

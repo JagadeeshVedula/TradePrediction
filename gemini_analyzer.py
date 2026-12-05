@@ -9,6 +9,8 @@ from config import (
     INVESTMENT_PER_STOCK,
     PROFIT_TARGET_INR,
     STOP_LOSS_INR,
+    TRAILING_SL_PUSH_INR,
+    TRAILING_SL_STEP_INR,
     TOP_N_PREDICTIONS,
     MIN_AI_CONFIDENCE_THRESHOLD
 )
@@ -171,7 +173,7 @@ Your task is to select the TOP {TOP_N_PREDICTIONS} INDIAN STOCKS (< ₹500) with
 - Assumed Capital Allocation: ₹25,000 per stock (entered at the current live `buy_price`, NOT yesterday's close or morning open).
 - Exit Strategy:
   * Pre-10:00 AM IST: Early target profit exit at +₹10.00 gain per share.
-  * Post-10:00 AM IST: Target at +₹{PROFIT_TARGET_INR:.2f} gain per share above `buy_price`; upon reaching target, Stop-Loss is pushed to +₹2 (locking +₹1 profit) and trails +₹1 for every +₹1 increase in stock price. Initial Stop-Loss is -₹{STOP_LOSS_INR:.2f} per share.
+  * Post-10:00 AM IST: Expected Target at +₹{PROFIT_TARGET_INR:.2f} gain per share above `buy_price`; upon reaching target, Stop-Loss is pushed by +₹{TRAILING_SL_PUSH_INR:.2f} and Expected + Stop-Loss trail +₹{TRAILING_SL_STEP_INR:.2f} for every +₹1 increase in stock price. Initial Stop-Loss is -₹{STOP_LOSS_INR:.2f} per share.
 
 ### LIVE MARKET STATUS (INDIAN & GLOBAL CUES):
 Indian Market Status: {ind_status} ({ind_avg:+.2f}%) | Global Cues Status: {glob_status} ({glob_avg:+.2f}%) | Overall Tone: {market_context.get("overall_tone", "NEUTRAL")}
@@ -534,7 +536,7 @@ def generate_gemini_analysis_markdown(
     lines.append("2. *Quantitative ML Model:* Screened technical indicators (RSI, MACD, 20-day Volume, ATR, Momentum).")
     lines.append("3. *Macro & News Ingestion:* Live US/Asian index cues and RSS news headlines fed into Gemini 2.5 Flash.")
     lines.append(f"4. *AI Synthesis:* Gemini analyzed news tailwinds vs downside volatility risk to pick the Top {len(predictions)} with highest conviction.")
-    lines.append("5. *Intraday Trade Rules:* Assumed ₹25k allocation; Pre-10:00 AM target +₹10; Post-10:00 AM +₹2 target with +₹1 trailing stop.")
+    lines.append(f"5. *Intraday Trade Rules:* Assumed ₹25k allocation; Pre-10:00 AM target +₹10; Post-10:00 AM +₹{PROFIT_TARGET_INR:g} expected target (+₹{TRAILING_SL_PUSH_INR:g} SL push & +₹{TRAILING_SL_STEP_INR:g} trailing stop).")
 
     return "\n".join(lines)
 

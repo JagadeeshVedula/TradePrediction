@@ -18,7 +18,8 @@ from sklearn.metrics import mean_absolute_error
 from config import (
     MODEL_PATH, SCALER_PATH, DEFAULT_GAIN_TARGET_PCT, DEFAULT_STOP_LOSS_PCT,
     TOP_N_PREDICTIONS, SUPABASE_BUCKET, MAX_STOCK_PRICE, INVESTMENT_PER_STOCK,
-    PROFIT_TARGET_INR, STOP_LOSS_INR, MIN_AI_CONFIDENCE_THRESHOLD
+    PROFIT_TARGET_INR, STOP_LOSS_INR, TRAILING_SL_PUSH_INR, TRAILING_SL_STEP_INR,
+    MIN_AI_CONFIDENCE_THRESHOLD
 )
 from data_fetcher import (
     FEATURE_COLUMNS,
@@ -375,6 +376,8 @@ class TechStockPredictor:
                 target_date_str=date_str,
                 target_rupees=PROFIT_TARGET_INR,
                 stop_loss_rupees=STOP_LOSS_INR,
+                trailing_sl_push=TRAILING_SL_PUSH_INR,
+                trailing_sl_step=TRAILING_SL_STEP_INR,
                 entry_time=entry_time
             )
 
@@ -385,7 +388,7 @@ class TechStockPredictor:
                 sim_reason = sim_trade.get('exit_reason', '')
                 sim_pnl = float(sim_trade.get('pnl_per_share', 0.0))
 
-                if 'TARGET' in ex_reason and ex_pnl > 0:
+                if 'TARGET' in ex_reason and ex_pnl >= 0:
                     # Live tracker already executed an intentional target/trailing exit; respect live execution
                     trade = existing_trade
                 elif 'TARGET' in sim_reason and sim_pnl > ex_pnl:

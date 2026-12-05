@@ -4,7 +4,14 @@ import numpy as np
 import datetime
 from zoneinfo import ZoneInfo
 from typing import Dict, Any, Tuple, Optional
-from config import MAX_STOCK_PRICE
+from config import (
+    MAX_STOCK_PRICE,
+    PROFIT_TARGET_INR,
+    STOP_LOSS_INR,
+    PRE_10AM_PROFIT_TARGET_INR,
+    TRAILING_SL_PUSH_INR,
+    TRAILING_SL_STEP_INR
+)
 
 def compute_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
     """Compute technical indicators and predictive feature set on stock dataframe."""
@@ -369,23 +376,23 @@ def evaluate_intraday_trade_1m(
     ticker: str,
     entry_price: float,
     target_date_str: str,
-    target_rupees: float = 2.0,
-    stop_loss_rupees: float = 1.0,
-    pre_10am_target_rupees: float = 10.0,
-    trailing_sl_push: float = 2.0,
-    trailing_sl_step: float = 1.0,
+    target_rupees: float = PROFIT_TARGET_INR,
+    stop_loss_rupees: float = STOP_LOSS_INR,
+    pre_10am_target_rupees: float = PRE_10AM_PROFIT_TARGET_INR,
+    trailing_sl_push: float = TRAILING_SL_PUSH_INR,
+    trailing_sl_step: float = TRAILING_SL_STEP_INR,
     entry_time: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     Evaluate intraday price action minute-by-minute against updated strategy rules:
     - Before 10:00 AM IST: Only sell if stock rises by +10 Rupees (EARLY_TARGET_MET).
     - After 10:00 AM IST:
-      * When stock reaches target amount (+₹2, e.g. 400 -> 402):
-        Stop loss is pushed to +2 (from 399 -> 401, locking in profit).
-      * For every +₹1 increase in stock price (e.g. 403, 404):
-        Stop loss increases by 1 (e.g. 402, 403).
-      * If price hits trailing stop loss: Exits to lock in maximum profit.
-      * If stock does not reach target: Initial stop loss (-₹1, e.g. 399) triggers.
+      * When stock reaches target/expected amount (+₹1, e.g. 88 -> 89):
+        Stop loss is pushed by +1 (from 87 -> 88) and expected steps to 90.
+      * For every +₹1 increase in stock price (e.g. 90, 91):
+        Stop loss increases by +1 (e.g. 89, 90) and expected steps by +1 (91, 92).
+      * If price hits trailing stop loss: Exits to lock in trailed level/profit.
+      * If stock does not reach target: Initial stop loss (-₹1, e.g. 87) triggers.
     Returns exact exit price, exit timestamp, exit reason, and per-share P&L.
     """
     ticker = normalize_ticker(ticker)
@@ -535,15 +542,15 @@ def evaluate_intraday_trade_1m(
                 break
         else:
             # After 10:00 AM IST: Trailing Stop Loss Strategy
-            # 1. Check if Target amount reached (e.g. 402 for 400 entry)
+            # 1. Check if Target/Expected amount reached (e.g. 89 for 88 entry)
             first_target_hit = False
             if bar_high >= target_price or target_hit:
                 if not target_hit:
                     target_hit = True
                     first_target_hit = True
 
-                # Target reached: stop loss is pushed to +2 (from 399 -> 401)
-                # and after that for every +1 increase, stop loss increases by 1 (e.g. 403 -> 402)
+                # Target reached: stop loss is pushed by +1 (from 87 -> 88), next expected steps to 90
+                # and after that for every +1 increase, stop loss and expected increase by 1 (e.g. 90 -> SL 89, Exp 91)
                 points_above_target = max(0.0, high_seen - target_price)
                 trailing_steps = int(points_above_target)
                 new_sl = round(initial_stop_loss + trailing_sl_push + trailing_steps * trailing_sl_step, 2)

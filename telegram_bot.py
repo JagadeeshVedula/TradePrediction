@@ -6,7 +6,7 @@ import datetime
 import requests
 from typing import Optional, List, Dict, Any
 
-from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, GEMINI_MODEL
+from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, GEMINI_MODEL, PROFIT_TARGET_INR, STOP_LOSS_INR, TRAILING_SL_PUSH_INR, TRAILING_SL_STEP_INR
 from pipeline_state import is_pipeline_enabled, set_pipeline_state, get_pipeline_status_text
 from gemini_analyzer import is_gemini_configured, get_gemini_api_key
 
@@ -256,7 +256,7 @@ def _execute_evening_command(chat_id: str):
     date_str = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")
     send_telegram_message(
         f"⏳ *Generating Evening P&L Report for {date_str}...*\n"
-        f"📊 Evaluating 1-minute intraday price action per share (+₹2 target with +₹1 Trailing SL / -₹1 initial SL) and retraining AI model...",
+        f"📊 Evaluating 1-minute intraday price action per share (+₹{PROFIT_TARGET_INR:g} expected target with +₹{TRAILING_SL_PUSH_INR:g} SL push & +₹{TRAILING_SL_STEP_INR:g} Trailing SL / -₹{STOP_LOSS_INR:g} initial SL) and retraining AI model...",
         target_chat_id=chat_id
     )
     try:
@@ -421,7 +421,7 @@ def handle_telegram_message(msg: dict):
             f"{pipeline_status}\n\n"
             f"🧠 *Google Gemini AI:* {gemini_badge}\n"
             f"🎯 *Universe:* Top Indian Stocks < ₹500 (Assumed ₹25k Allocation per Stock)\n"
-            f"⚡ *Strategy:* Pre-10am (+₹10) | Post-10am Target (+₹2, Trailing SL: +₹2 on target, then +₹1 per +₹1 rise) / Stop Loss (-₹1)\n"
+            f"⚡ *Strategy:* Pre-10am (+₹10) | Post-10am Expected (+₹{PROFIT_TARGET_INR:g}, Trailing SL: +₹{TRAILING_SL_PUSH_INR:g} on target, then +₹{TRAILING_SL_STEP_INR:g} per +₹1 rise) / Initial SL (-₹{STOP_LOSS_INR:g})\n"
             f"───────────────────────────\n"
             f"Send `/morning` to run predictions, `/analysis` for Gemini deep dive, `/full_pipeline` for full cycle, or `/help` for commands."
         )

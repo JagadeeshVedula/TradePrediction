@@ -161,13 +161,14 @@ def fetch_latest_ticker_features(ticker: str, lookback_days: int = 120) -> Optio
             df.columns = df.columns.get_level_values(0)
 
         buy_price = None
+        day_open = None
+        day_high = None
+        day_low = None
         intraday_gain_pct = None
         above_vwap = None
 
-        prelim_close = _to_scalar(df['Close'].iloc[-1])
-
-        # During live market hours, inspect 1m intraday bars for stocks near/under target price
-        if is_trading_hours and (pd.isna(prelim_close) or prelim_close < MAX_STOCK_PRICE * 1.15):
+        # During live market hours, inspect 1m intraday bars for ALL Nifty 50 stocks (no price cap)
+        if is_trading_hours:
             try:
                 df_1m = yf.download(ticker, period="1d", interval="1m", progress=False)
                 if not df_1m.empty:
@@ -182,10 +183,14 @@ def fetch_latest_ticker_features(ticker: str, lookback_days: int = 120) -> Optio
                     today_1m = df_1m[df_1m.index.strftime('%Y-%m-%d') == today_str]
                     if not today_1m.empty:
                         buy_price = round(_to_scalar(today_1m['Close'].iloc[-1]), 2)
-                        intraday_open = _to_scalar(today_1m['Open'].iloc[0])
-                        intraday_high = float(today_1m['High'].max())
-                        intraday_low = float(today_1m['Low'].min())
+                        intraday_open = round(_to_scalar(today_1m['Open'].iloc[0]), 2)
+                        intraday_high = round(float(today_1m['High'].max()), 2)
+                        intraday_low = round(float(today_1m['Low'].min()), 2)
                         intraday_vol = float(today_1m['Volume'].sum()) if 'Volume' in today_1m.columns else 0.0
+
+                        day_open = intraday_open
+                        day_high = intraday_high
+                        day_low = intraday_low
 
                         if intraday_open > 0:
                             intraday_gain_pct = round(((buy_price - intraday_open) / intraday_open) * 100, 2)
@@ -196,9 +201,9 @@ def fetch_latest_ticker_features(ticker: str, lookback_days: int = 120) -> Optio
                         else:
                             above_vwap = bool(buy_price >= intraday_open)
 
-                        # Synchronize daily dataframe with live intraday state & projected volume pace
-                        elapsed_mins = max(10.0, min(375.0, (now_ist.hour * 60 + now_ist.minute) - (9 * 60 + 15)))
-                        scale_factor = 375.0 / elapsed_mins
+                        # Synchronize daily dataframe with live intraday state & capped projected volume pace
+                        elapsed_mins = max(15.0, min(375.0, (now_ist.hour * 60 + now_ist.minute) - (9 * 60 + 15)))
+                        scale_factor = min(4.0, 375.0 / elapsed_mins)
                         projected_vol = intraday_vol * scale_factor
 
                         df['Close'] = df['Close'].astype(float)
@@ -209,8 +214,10 @@ def fetch_latest_ticker_features(ticker: str, lookback_days: int = 120) -> Optio
                         if df_idx_dates[-1] == today_str:
                             last_idx = df.index[-1]
                             df.loc[last_idx, 'Close'] = float(buy_price)
-                            df.loc[last_idx, 'High'] = float(max(_to_scalar(df.loc[last_idx, 'High']), intraday_high))
-                            df.loc[last_idx, 'Low'] = float(min(_to_scalar(df.loc[last_idx, 'Low']), intraday_low))
+                            day_high = round(float(max(_to_scalar(df.loc[last_idx, 'High']), intraday_high)), 2)
+                            day_low = round(float(min(_to_scalar(df.loc[last_idx, 'Low']), intraday_low)), 2)
+                            df.loc[last_idx, 'High'] = float(day_high)
+                            df.loc[last_idx, 'Low'] = float(day_low)
                             raw_vol = _to_scalar(df.loc[last_idx, 'Volume'])
                             eff_vol = raw_vol * scale_factor if raw_vol > 0 else projected_vol
                             if eff_vol > 0:
@@ -246,6 +253,16 @@ def fetch_latest_ticker_features(ticker: str, lookback_days: int = 120) -> Optio
         if not buy_price or buy_price <= 0:
             buy_price = round(_to_scalar(df['Open'].iloc[-1]), 2)
 
+        if day_open is None or day_open <= 0:
+            open_p = _to_scalar(df['Open'].iloc[-1])
+            day_open = round(open_p, 2) if (not pd.isna(open_p) and open_p > 0) else buy_price
+        if day_high is None or day_high <= 0:
+            high_p = _to_scalar(df['High'].iloc[-1])
+            day_high = round(max(buy_price, high_p), 2) if (not pd.isna(high_p) and high_p > 0) else buy_price
+        if day_low is None or day_low <= 0:
+            low_p = _to_scalar(df['Low'].iloc[-1])
+            day_low = round(min(buy_price, low_p), 2) if (not pd.isna(low_p) and low_p > 0) else buy_price
+
         df_ind = compute_technical_indicators(df)
         df_clean = df_ind.dropna(subset=FEATURE_COLUMNS)
         if df_clean.empty:
@@ -265,6 +282,9 @@ def fetch_latest_ticker_features(ticker: str, lookback_days: int = 120) -> Optio
             'ticker': ticker,
             'starting_price': buy_price,
             'buy_price': buy_price,
+            'day_open': day_open,
+            'day_high': day_high,
+            'day_low': day_low,
             'entry_time': entry_time,
             'intraday_gain_pct': intraday_gain_pct,
             'above_vwap': above_vwap,
@@ -423,13 +443,15 @@ def evaluate_intraday_trade_1m(
     df_1m = fetch_intraday_1m_data(ticker)
     
     # Filter 1m bars for target date (normalizing timestamps to Asia/Kolkata)
+    day_bars = pd.DataFrame()
     if not df_1m.empty:
         df_1m.index = pd.to_datetime(df_1m.index)
         if df_1m.index.tz is None:
             df_1m.index = df_1m.index.tz_localize(ist)
         else:
             df_1m.index = df_1m.index.tz_convert(ist)
-        matching_bars = df_1m[df_1m.index.strftime('%Y-%m-%d') == target_date_str]
+        day_bars = df_1m[df_1m.index.strftime('%Y-%m-%d') == target_date_str]
+        matching_bars = day_bars
         # Only track price action at or after the exact entry/buy timestamp (e.g. 10:00 IST)
         if entry_time and not matching_bars.empty:
             try:
@@ -440,6 +462,10 @@ def evaluate_intraday_trade_1m(
     else:
         matching_bars = pd.DataFrame()
 
+    full_day_open = round(_to_scalar(day_bars['Open'].iloc[0]), 2) if (not day_bars.empty and 'Open' in day_bars.columns) else entry_price
+    full_day_high = round(float(day_bars['High'].max()), 2) if not day_bars.empty else entry_price
+    full_day_low = round(float(day_bars['Low'].min()), 2) if not day_bars.empty else entry_price
+
     if matching_bars.empty:
         # Only fallback to daily actuals if date is in the past or today's market has closed (>= 15:30 IST)
         is_past_or_closed = (
@@ -448,6 +474,7 @@ def evaluate_intraday_trade_1m(
         )
         daily_actuals = fetch_market_close_actuals(ticker, target_date_str) if is_past_or_closed else None
         if daily_actuals:
+            open_p = daily_actuals.get('starting_price', entry_price)
             close_p = daily_actuals['close_price']
             high_p = daily_actuals['high_price']
             low_p = daily_actuals['low_price']
@@ -456,7 +483,7 @@ def evaluate_intraday_trade_1m(
                 exit_price = early_target_price
                 exit_reason = f"EARLY_TARGET_MET (+₹{pre_10am_target_rupees:g})"
             elif high_p >= target_price:
-                steps = int(max(0.0, high_p - target_price))
+                steps = int(max(0.0, high_p - target_price) / trailing_sl_step) if trailing_sl_step > 0 else 0
                 trailing_sl = round(initial_stop_loss + trailing_sl_push + steps * trailing_sl_step, 2)
                 # When target reached, position cannot exit below trailing stop loss
                 exit_price = max(trailing_sl, close_p)
@@ -476,6 +503,7 @@ def evaluate_intraday_trade_1m(
             return {
                 'ticker': ticker,
                 'entry_price': entry_price,
+                'open_price': open_p,
                 'exit_price': exit_price,
                 'high_price': high_p,
                 'low_price': low_p,
@@ -489,9 +517,10 @@ def evaluate_intraday_trade_1m(
             return {
                 'ticker': ticker,
                 'entry_price': entry_price,
+                'open_price': full_day_open,
                 'exit_price': entry_price,
-                'high_price': entry_price,
-                'low_price': entry_price,
+                'high_price': full_day_high,
+                'low_price': full_day_low,
                 'close_price': entry_price,
                 'exit_reason': "SESSION_PENDING",
                 'exit_time': "PENDING",
@@ -552,7 +581,7 @@ def evaluate_intraday_trade_1m(
                 # Target reached: stop loss is pushed by +1 (from 87 -> 88), next expected steps to 90
                 # and after that for every +1 increase, stop loss and expected increase by 1 (e.g. 90 -> SL 89, Exp 91)
                 points_above_target = max(0.0, high_seen - target_price)
-                trailing_steps = int(points_above_target)
+                trailing_steps = int(points_above_target / trailing_sl_step) if trailing_sl_step > 0 else 0
                 new_sl = round(initial_stop_loss + trailing_sl_push + trailing_steps * trailing_sl_step, 2)
                 current_stop_loss = max(current_stop_loss, new_sl)
 
@@ -603,9 +632,10 @@ def evaluate_intraday_trade_1m(
     return {
         'ticker': ticker,
         'entry_price': entry_price,
+        'open_price': full_day_open,
         'exit_price': exit_price,
-        'high_price': round(high_seen, 2),
-        'low_price': round(low_seen, 2),
+        'high_price': round(max(full_day_high, high_seen), 2),
+        'low_price': round(min(full_day_low, low_seen), 2),
         'close_price': round(_to_scalar(matching_bars.iloc[-1]['Close']), 2),
         'exit_reason': exit_reason,
         'exit_time': exit_time,

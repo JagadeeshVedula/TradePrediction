@@ -10,7 +10,8 @@ if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
 
 from config import (
     TOP_N_PREDICTIONS, PROFIT_TARGET_INR, STOP_LOSS_INR,
-    TRAILING_SL_PUSH_INR, TRAILING_SL_STEP_INR, MIN_AI_CONFIDENCE_THRESHOLD
+    TRAILING_SL_PUSH_INR, TRAILING_SL_STEP_INR, MIN_AI_CONFIDENCE_THRESHOLD,
+    MAX_STOCK_PRICE, NIFTY_50_TICKERS
 )
 from data_fetcher import evaluate_intraday_trade_1m, fetch_latest_ticker_features, FEATURE_COLUMNS
 from reporter import generate_morning_report_markdown, generate_evening_report_markdown
@@ -619,14 +620,14 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
         ist = ZoneInfo("Asia/Kolkata")
         fake_10am = datetime.datetime(2026, 12, 4, 10, 0, tzinfo=ist)
 
-        # 50 daily bars ending today with Open=150.00 and partial 45-min volume=150k (avg full day=1M)
+        # 50 daily bars ending today with Open=150.00 and strong 45-min volume=300k (avg full day=1M)
         dates = pd.date_range(end="2026-12-04", periods=50, freq="B")
         daily_df = pd.DataFrame({
             'Open': [148.0] * 49 + [150.0],
             'High': [151.0] * 49 + [155.0],
             'Low': [147.0] * 49 + [149.8],
             'Close': [149.0] * 49 + [154.0],
-            'Volume': [1000000.0] * 49 + [150000.0],
+            'Volume': [1000000.0] * 49 + [300000.0],
         }, index=dates)
 
         # 1m intraday bars from 09:15 to 10:00 where current 10:00 AM Close = 154.50
@@ -640,7 +641,7 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
             'High': [152.2, 154.0, 155.0],
             'Low': [149.8, 151.8, 153.5],
             'Close': [152.0, 153.8, 154.5],
-            'Volume': [60000.0, 45000.0, 45000.0],
+            'Volume': [120000.0, 90000.0, 90000.0],
         }, index=intraday_times)
 
         def mock_download(ticker, period="6mo", interval="1d", progress=False):
@@ -661,8 +662,11 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
         self.assertEqual(res['entry_time'], "10:00")
         self.assertEqual(res['intraday_gain_pct'], 3.0)
         self.assertTrue(res['above_vwap'])
-        # 45 minutes into 375-min day: 150k * (375/45) = 1.25M vs 1M 20-day avg => ratio > 1.0
+        # Capped 4.0x projection on 300k 45-min volume = 1.2M vs ~1M 20-day avg => ratio > 1.0
         self.assertGreater(res['features']['volume_ratio'], 1.0)
+        self.assertEqual(res['day_open'], 150.0)
+        self.assertEqual(res['day_high'], 155.0)
+        self.assertEqual(res['day_low'], 149.8)
 
     def test_evaluate_intraday_trade_1m_respects_entry_time_10am(self):
         """
@@ -813,6 +817,126 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
         self.assertIn("Monday, 07 Dec 2026", res_evening)
         self.assertIn("stock market holiday", res_analysis)
         self.assertIn("Monday, 28 Dec 2026", res_analysis)
+
+    def test_nifty50_universe_no_500_cap_and_price_fields_in_reports(self):
+        """
+        Verify:
+        1. MAX_STOCK_PRICE limit (<500) is removed and full 50-stock Nifty 50 universe is active.
+        2. High-priced Nifty 50 stocks (e.g. RELIANCE @ 1320.50, TCS @ 3850.00) are eligible.
+        3. Both Morning and Evening reports display Starting Price (Open), Purchased Price,
+           Day High Price, and Day Lowest Price.
+        """
+        self.assertIsNone(MAX_STOCK_PRICE)
+        self.assertEqual(len(NIFTY_50_TICKERS), 50)
+        self.assertIn("RELIANCE.NS", NIFTY_50_TICKERS)
+        self.assertIn("TCS.NS", NIFTY_50_TICKERS)
+        self.assertIn("TMPV.NS", NIFTY_50_TICKERS)
+
+        high_features = {
+            'rsi_14': 56.0, 'volume_ratio': 1.5, 'macd': 1.2, 'macd_signal': 0.5,
+            'macd_hist': 0.7, 'ema_9_diff': 1.2, 'ema_20_diff': 1.8, 'sma_50_diff': 2.5,
+            'atr_pct': 1.6, 'momentum_1d': 1.1, 'momentum_3d': 2.0, 'momentum_5d': 3.5,
+            'gap_pct': 0.2, 'intraday_range': 1.9
+        }
+
+        def mock_fetch(ticker):
+            if ticker == 'RELIANCE.NS':
+                return {
+                    'ticker': 'RELIANCE.NS', 'starting_price': 1320.50, 'buy_price': 1320.50,
+                    'day_open': 1312.00, 'day_high': 1324.00, 'day_low': 1309.50,
+                    'entry_time': '10:00', 'intraday_gain_pct': 0.65, 'above_vwap': True,
+                    'features': high_features
+                }
+            return {
+                'ticker': 'TCS.NS', 'starting_price': 3850.00, 'buy_price': 3850.00,
+                'day_open': 3835.00, 'day_high': 3860.00, 'day_low': 3828.00,
+                'entry_time': '10:00', 'intraday_gain_pct': 0.39, 'above_vwap': True,
+                'features': high_features
+            }
+
+        predictor = TechStockPredictor()
+        with patch('ml_model.fetch_latest_ticker_features', side_effect=mock_fetch):
+            with patch.object(predictor, 'model_rf', MagicMock(predict=MagicMock(return_value=[2.4]))):
+                with patch.object(predictor, 'model_gb', MagicMock(predict=MagicMock(return_value=[2.6]))):
+                    with patch.object(predictor, 'scaler', MagicMock(transform=MagicMock(return_value=[[1]*len(FEATURE_COLUMNS)]))):
+                        with patch('ml_model.get_market_context_summary', return_value={'indian_status': 'GREEN', 'indian_avg_pct': 0.5, 'overall_tone': 'BULLISH', 'news_items': []}):
+                            with patch('ml_model.fetch_stock_specific_news', return_value=[]):
+                                with patch('ml_model.analyze_and_rank_predictions_with_gemini', side_effect=lambda cands, ctx: cands):
+                                    picks = predictor.predict_top_5_gainers(['RELIANCE.NS', 'TCS.NS'])
+
+        self.assertEqual(len(picks), 2)
+        self.assertEqual(picks[0]['ticker'], 'RELIANCE.NS')
+        self.assertEqual(picks[0]['starting_price'], 1320.50)
+        self.assertEqual(picks[0]['day_open'], 1312.00)
+        self.assertEqual(picks[0]['day_high'], 1324.00)
+        self.assertEqual(picks[0]['day_low'], 1309.50)
+        # Adaptive risk levels (~0.8% for Rs 1320.50 => ~Rs 10.56 target/SL)
+        self.assertGreater(picks[0]['target_price'] - 1320.50, 5.0)
+        self.assertGreater(1320.50 - picks[0]['stop_loss'], 5.0)
+
+        morning_md = generate_morning_report_markdown("2026-12-18", picks)
+        for expected_txt in [
+            "NIFTY 50", "Starting Price (Open)", "Purchased Price (@ 10:00 IST)",
+            "Day High Price", "Day Lowest Price", "1312.00", "1320.50", "1324.00", "1309.50"
+        ]:
+            self.assertIn(expected_txt, morning_md)
+
+        evening_summary = {
+            'predictions': picks,
+            'outcomes': [
+                {
+                    'ticker': 'RELIANCE.NS', 'starting_price': 1320.50, 'open_price': 1312.00,
+                    'high_price': 1335.00, 'low_price': 1309.50, 'close_price': 1331.00,
+                    'exit_price': 1331.06, 'exit_reason': 'TARGET_MET_TRAILING_STOP (+₹10.56)',
+                    'exit_time': '13:45', 'quantity': 18, 'invested_amount': 23769.0,
+                    'pnl_per_share': 10.56, 'total_pnl': 190.08
+                },
+                {
+                    'ticker': 'TCS.NS', 'starting_price': 3850.00, 'open_price': 3835.00,
+                    'high_price': 3890.00, 'low_price': 3828.00, 'close_price': 3880.00,
+                    'exit_price': 3880.80, 'exit_reason': 'TARGET_MET_TRAILING_STOP (+₹30.80)',
+                    'exit_time': '14:15', 'quantity': 6, 'invested_amount': 23100.0,
+                    'pnl_per_share': 30.80, 'total_pnl': 184.80
+                }
+            ],
+            'win_rate_pct': 100.0, 'wins_count': 2, 'total_count': 2, 'mae': 0.5
+        }
+        evening_md = generate_evening_report_markdown("2026-12-18", evening_summary)
+        for expected_txt in [
+            "Nifty 50", "Starting Price (Open)", "Purchased Price (@ 10:00)",
+            "Day High Price", "Day Lowest Price", "1312.00", "1320.50", "1335.00", "1309.50",
+            "3835.00", "3850.00", "3890.00", "3828.00"
+        ]:
+            self.assertIn(expected_txt, evening_md)
+
+    def test_anti_chase_and_red_market_confidence_penalty(self):
+        """
+        Verify that overextended intraday spikes (+2.1%), overbought RSI (76),
+        wild ATR (4.0%), and a RED Indian market drop confidence well below 95%.
+        """
+        extended_features = {
+            'rsi_14': 76.0, 'volume_ratio': 1.6, 'macd': 1.0, 'macd_signal': 0.5,
+            'macd_hist': 0.5, 'ema_9_diff': 3.5, 'ema_20_diff': 4.0, 'sma_50_diff': 5.0,
+            'atr_pct': 4.0, 'momentum_1d': 3.5, 'momentum_3d': 5.0, 'momentum_5d': 7.0,
+            'gap_pct': 1.0, 'intraday_range': 4.2
+        }
+        predictor = TechStockPredictor()
+        with patch('ml_model.fetch_latest_ticker_features', return_value={
+            'ticker': 'RELIANCE.NS', 'starting_price': 1350.0, 'buy_price': 1350.0,
+            'day_open': 1322.0, 'day_high': 1352.0, 'day_low': 1320.0,
+            'entry_time': '10:00', 'intraday_gain_pct': 2.12, 'above_vwap': True,
+            'features': extended_features
+        }):
+            with patch.object(predictor, 'model_rf', MagicMock(predict=MagicMock(return_value=[2.0]))):
+                with patch.object(predictor, 'model_gb', MagicMock(predict=MagicMock(return_value=[2.0]))):
+                    with patch.object(predictor, 'scaler', MagicMock(transform=MagicMock(return_value=[[1]*len(FEATURE_COLUMNS)]))):
+                        with patch('ml_model.get_market_context_summary', return_value={'indian_status': 'RED', 'indian_avg_pct': -0.75, 'overall_tone': 'BEARISH', 'news_items': []}):
+                            with patch('ml_model.fetch_stock_specific_news', return_value=[]):
+                                with patch('ml_model.analyze_and_rank_predictions_with_gemini', side_effect=lambda cands, ctx: cands):
+                                    picks = predictor.predict_top_5_gainers(['RELIANCE.NS'])
+
+        self.assertEqual(picks, [])
+        self.assertLess(predictor.last_candidates[0]['confidence_score'], 95.0)
 
 if __name__ == '__main__':
     unittest.main()

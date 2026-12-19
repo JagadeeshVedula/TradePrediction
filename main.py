@@ -21,7 +21,7 @@ from market_calendar import is_market_holiday, format_market_holiday_message
 from gemini_analyzer import generate_unconfident_market_analysis_markdown
 
 def parse_args():
-    parser = argparse.ArgumentParser(description=f"Top {TOP_N_PREDICTIONS} Indian Stocks (< ₹500) Gain Predictor & Intraday 1m Tracker System")
+    parser = argparse.ArgumentParser(description=f"Top {TOP_N_PREDICTIONS} Nifty 50 Stocks Gain Predictor & Intraday 1m Tracker System")
     parser.add_argument(
         "--mode",
         choices=["morning", "evening", "monitor", "analysis", "gemini-analysis", "train-initial", "test-telegram", "get-chats", "full-cycle", "full_cycle", "full_pipeline", "telegram-bot", "news"],
@@ -56,7 +56,7 @@ def run_train_initial():
 from typing import Optional
 
 def run_morning_mode(date_str: str, send_telegram: bool = False, target_chat_id: Optional[str] = None, force: bool = False):
-    print(f"🌅 Running Morning Analysis for Top Indian Stocks under ₹500 ({date_str})...")
+    print(f"🌅 Running Morning Analysis for Top Nifty 50 Stocks ({date_str})...")
     init_db()
 
     # Preserve and reuse existing valid morning predictions if already generated for today
@@ -116,7 +116,7 @@ def run_morning_mode(date_str: str, send_telegram: bool = False, target_chat_id:
 
     # Save to database
     save_predictions(date_str, top_picks)
-    print(f"💾 Top {len(top_picks)} predictions (< ₹500) saved to database for date {date_str}.")
+    print(f"💾 Top {len(top_picks)} Nifty 50 predictions saved to database for date {date_str}.")
 
     # Generate Morning Report with Global Cues and Gemini Insights
     report = generate_morning_report_markdown(
@@ -199,7 +199,7 @@ def run_full_cycle_mode(date_str: str, send_telegram: bool = True, target_chat_i
     print(f"🔄 Executing Full Pipeline Cycle for {date_str}...")
     
     # Phase 1: Morning / Live Intraday Prediction
-    print("🌅 Phase 1: Checking / Generating Live Predictions (< ₹500 stocks)...")
+    print("🌅 Phase 1: Checking / Generating Live Predictions (Nifty 50 stocks)...")
     existing = get_predictions_by_date(date_str) if not force else None
     if existing and len(existing) >= TOP_N_PREDICTIONS and not force:
         print(f"📌 Phase 1: Reusing existing Top {len(existing)} morning predictions recorded for {date_str}.")

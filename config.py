@@ -17,53 +17,61 @@ SUPABASE_URL = os.getenv("SUPABASE_URL", "")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
 SUPABASE_BUCKET = os.getenv("SUPABASE_BUCKET", "ml-models")
 
-# Default Universe: Top Indian Stocks (NSE) - Includes highly liquid stocks priced under Rs. 500
-DEFAULT_INDIAN_TICKERS = [
-    # Top Stocks & Liquid Candidates under Rs. 500
+# Default Universe: Complete Nifty 50 Index Constituents (NSE) - All Price Ranges
+NIFTY_50_TICKERS = [
+    "ADANIENT.NS",    # Adani Enterprises
+    "ADANIPORTS.NS",  # Adani Ports & SEZ
+    "APOLLOHOSP.NS",  # Apollo Hospitals
+    "ASIANPAINT.NS",  # Asian Paints
+    "AXISBANK.NS",    # Axis Bank
+    "BAJAJ-AUTO.NS",  # Bajaj Auto
+    "BAJFINANCE.NS",  # Bajaj Finance
+    "BAJAJFINSV.NS",  # Bajaj Finserv
+    "BEL.NS",         # Bharat Electronics
+    "BHARTIARTL.NS",  # Bharti Airtel
+    "BPCL.NS",        # Bharat Petroleum
+    "CIPLA.NS",       # Cipla
+    "COALINDIA.NS",   # Coal India
+    "DRREDDY.NS",     # Dr. Reddy's Laboratories
+    "EICHERMOT.NS",   # Eicher Motors
+    "ETERNAL.NS",     # Eternal Ltd (Zomato)
+    "GRASIM.NS",      # Grasim Industries
+    "HCLTECH.NS",     # HCL Technologies
+    "HDFCBANK.NS",    # HDFC Bank
+    "HDFCLIFE.NS",    # HDFC Life Insurance
+    "HEROMOTOCO.NS",  # Hero MotoCorp
+    "HINDALCO.NS",    # Hindalco Industries
+    "HINDUNILVR.NS",  # Hindustan Unilever
+    "ICICIBANK.NS",   # ICICI Bank
+    "INDUSINDBK.NS",  # IndusInd Bank
+    "INFY.NS",        # Infosys
+    "ITC.NS",         # ITC Limited
+    "JIOFIN.NS",      # Jio Financial Services
+    "JSWSTEEL.NS",    # JSW Steel
+    "KOTAKBANK.NS",   # Kotak Mahindra Bank
+    "LT.NS",          # Larsen & Toubro
+    "M&M.NS",         # Mahindra & Mahindra
+    "MARUTI.NS",      # Maruti Suzuki
+    "NESTLEIND.NS",   # Nestle India
+    "NTPC.NS",        # NTPC Limited
+    "ONGC.NS",        # Oil & Natural Gas Corp
+    "POWERGRID.NS",   # Power Grid Corp
+    "RELIANCE.NS",    # Reliance Industries
+    "SBILIFE.NS",     # SBI Life Insurance
+    "SHRIRAMFIN.NS",  # Shriram Finance
+    "SBIN.NS",        # State Bank of India
+    "SUNPHARMA.NS",   # Sun Pharmaceutical
+    "TCS.NS",         # Tata Consultancy Services
+    "TMPV.NS",        # Tata Motors Passenger Vehicles
     "TATASTEEL.NS",   # Tata Steel
-    "WIPRO.NS",      # Wipro
-    "NTPC.NS",       # NTPC
-    "POWERGRID.NS",  # Power Grid Corp
-    "IOC.NS",        # Indian Oil Corporation
-    "GAIL.NS",       # GAIL India
-    "COALINDIA.NS",  # Coal India
-    "BHEL.NS",       # Bharat Heavy Electricals
-    "BEL.NS",        # Bharat Electronics
-    "NATIONALUM.NS", # National Aluminium
-    "PNB.NS",        # Punjab National Bank
-    "UNIONBANK.NS",  # Union Bank of India
-    "IRFC.NS",       # Indian Railway Finance Corp
-    "SJVN.NS",       # SJVN Limited
-    "SUZLON.NS",     # Suzlon Energy
-    "IDFCFIRSTB.NS", # IDFC First Bank
-    "EXIDEIND.NS",   # Exide Industries
-    "NMDC.NS",       # NMDC Limited
-    "CANBK.NS",      # Canara Bank
-    "FEDERALBNK.NS", # Federal Bank
-    "NHPC.NS",       # NHPC Limited
-    "HUDCO.NS",      # HUDCO
-    "MOTHERSON.NS",  # Samvardhana Motherson
-    "SAIL.NS",       # Steel Authority of India
-    "BANKBARODA.NS", # Bank of Baroda
-    "TATAPOWER.NS",  # Tata Power
-    "ASHOKLEY.NS",   # Ashok Leyland
-    "MANAPPURAM.NS", # Manappuram Finance
-    "TRIDENT.NS",    # Trident Limited
-    "HFCL.NS",       # HFCL Limited
-    "ZENSARTECH.NS", # Zensar Technologies
-    "HINDCOPPER.NS", # Hindustan Copper
-    "IDBI.NS",       # IDBI Bank
-
-
-    # Additional Large Cap Universe for historical context
-    "INFY.NS",
-    "TCS.NS",
-    "RELIANCE.NS",
-    "HDFCBANK.NS",
-    "ICICIBANK.NS",
-    "SBIN.NS",
-    "ITC.NS"
+    "TECHM.NS",       # Tech Mahindra
+    "TITAN.NS",       # Titan Company
+    "TRENT.NS",       # Trent Limited
+    "ULTRACEMCO.NS",  # UltraTech Cement
+    "WIPRO.NS",       # Wipro
 ]
+
+DEFAULT_INDIAN_TICKERS = NIFTY_50_TICKERS
 
 # Alias for backward compatibility across modules
 DEFAULT_TECH_TICKERS = DEFAULT_INDIAN_TICKERS
@@ -75,17 +83,52 @@ MODEL_PATH = "stock_model.pkl"
 SCALER_PATH = "scaler.pkl"
 
 # Prediction and Trade Parameters (User Strategy Rules)
-MAX_STOCK_PRICE = 500.0         # Maximum stock price (Rs. 500)
+MAX_STOCK_PRICE = None          # No upper price limit; all Nifty 50 stocks are eligible
 INVESTMENT_PER_STOCK = 25000.0  # Assumed investment per stock (Rs. 25,000)
-PROFIT_TARGET_INR = 1.0         # Initial target/expected (+Rs. 1) after 10:00 AM
-PRE_10AM_PROFIT_TARGET_INR = 10.0 # Profit target (+Rs. 10) before 10:00 AM
-STOP_LOSS_INR = 1.0             # Initial stop loss (-Rs. 1) after 10:00 AM
-TRAILING_SL_PUSH_INR = 1.0      # When target (+Rs. 1) is reached, push stop loss by +Rs. 1 (from entry-1 to entry, and expected steps +Rs. 1)
-TRAILING_SL_STEP_INR = 1.0      # For every +Rs. 1 increase after target, stop loss increases by Rs. 1 and expected steps +Rs. 1
+PROFIT_TARGET_INR = 1.0         # Floor target (+Rs. 1)
+PRE_10AM_PROFIT_TARGET_INR = 10.0 # Floor pre-10:00 AM target (+Rs. 10)
+STOP_LOSS_INR = 1.0             # Floor initial stop loss (-Rs. 1)
+TRAILING_SL_PUSH_INR = 1.0      # Floor trailing SL push (+Rs. 1)
+TRAILING_SL_STEP_INR = 1.0      # Floor trailing SL step (+Rs. 1)
 
-DEFAULT_GAIN_TARGET_PCT = 2.0   # Minimum expected target gain % for model scoring
-DEFAULT_STOP_LOSS_PCT = 1.5    # Fallback risk stop loss %
-LOOKBACK_DAYS = 60             # Days of historical market data for indicator computation
-TOP_N_PREDICTIONS = 2          # Number of top stocks to recommend daily (Top 2 highest accuracy)
+# Adaptive percentage risk levels across all Nifty 50 price tiers (Rs. 50 - Rs. 15,000+)
+PROFIT_TARGET_PCT = 0.008       # +0.8% target above buy price (min Rs. 1.00)
+STOP_LOSS_PCT = 0.008           # -0.8% stop loss below buy price (min Rs. 1.00)
+TRAILING_LOCK_PCT = 0.004       # Immediately lock +0.4% positive profit when target hits
+TRAILING_STEP_PCT = 0.002       # Trail +0.2% SL for each +0.2% gain above target
+PRE_10AM_PROFIT_TARGET_PCT = 0.025  # +2.5% early exit target before 10:00 AM (min Rs. 10)
+
+DEFAULT_GAIN_TARGET_PCT = 1.5   # Minimum expected target gain % for model scoring
+DEFAULT_STOP_LOSS_PCT = 0.8     # Fallback risk stop loss %
+LOOKBACK_DAYS = 60              # Days of historical market data for indicator computation
+TOP_N_PREDICTIONS = 2           # Number of top stocks to recommend daily (Top 2 highest accuracy)
 MIN_AI_CONFIDENCE_THRESHOLD = 95.0  # Minimum AI confidence required (>95%) to recommend trades
+
+
+def compute_trade_risk_levels(buy_price: float) -> dict:
+    """
+    Compute adaptive Target, Initial Stop Loss, and Trailing SL push/step for any Nifty 50 stock price.
+    Locks positive profit immediately when target is achieved instead of a 0-profit breakeven trap.
+    """
+    if buy_price <= 0:
+        return {
+            "target_rupees": PROFIT_TARGET_INR,
+            "stop_loss_rupees": STOP_LOSS_INR,
+            "trailing_sl_push": TRAILING_SL_PUSH_INR,
+            "trailing_sl_step": TRAILING_SL_STEP_INR,
+            "pre_10am_target_rupees": PRE_10AM_PROFIT_TARGET_INR,
+        }
+    target_rs = max(PROFIT_TARGET_INR, round(buy_price * PROFIT_TARGET_PCT, 2))
+    sl_rs = max(STOP_LOSS_INR, round(buy_price * STOP_LOSS_PCT, 2))
+    lock_profit_rs = max(0.5 if buy_price < 150 else 0.0, round(buy_price * TRAILING_LOCK_PCT, 2))
+    push_rs = round(sl_rs + lock_profit_rs, 2)
+    step_rs = max(0.5, round(buy_price * TRAILING_STEP_PCT, 2))
+    pre_10am_rs = max(PRE_10AM_PROFIT_TARGET_INR, round(buy_price * PRE_10AM_PROFIT_TARGET_PCT, 2))
+    return {
+        "target_rupees": target_rs,
+        "stop_loss_rupees": sl_rs,
+        "trailing_sl_push": push_rs,
+        "trailing_sl_step": step_rs,
+        "pre_10am_target_rupees": pre_10am_rs,
+    }
 

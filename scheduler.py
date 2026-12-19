@@ -13,10 +13,13 @@ if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
 from zoneinfo import ZoneInfo
 from pipeline_state import is_pipeline_enabled
 from telegram_bot import start_telegram_bot_background
+from market_calendar import is_market_holiday
 
 def is_market_day() -> bool:
-    """Check if today is a weekday (Monday-Friday) in IST."""
-    return datetime.datetime.now(ZoneInfo("Asia/Kolkata")).weekday() < 5
+    """Check if today is an open NSE trading day (excludes weekends and holidays)."""
+    today_str = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")
+    holiday, _ = is_market_holiday(today_str)
+    return not holiday
 
 def run_job(mode: str):
     """Execute main.py command mode."""
@@ -30,7 +33,7 @@ def run_job(mode: str):
 def start_scheduler():
     """Daily scheduler loop monitoring market hours in IST."""
     ist = ZoneInfo("Asia/Kolkata")
-    print("⏰ Indian Stock Trading AI Scheduler Started (< ₹500 Universe)...")
+    print("⏰ Indian Stock Trading AI Scheduler Started (Nifty 50 Universe)...")
     print("  • Scheduled Morning Prediction Run: 09:15 AM IST (Gemini AI + Global Cues)")
     print("  • Intraday 1-Minute Live Monitoring: 09:15 AM - 03:30 PM IST")
     print("  • Scheduled Evening Report & Retraining Run: 04:30 PM IST")
@@ -67,7 +70,7 @@ def start_scheduler():
         if is_market_day():
             # Morning trigger around 09:15 AM IST
             if now.hour == 9 and now.minute >= 15 and not morning_executed_today:
-                print("🌅 Market Open Time Reached (09:15 AM IST)! Running Morning Analysis (< ₹500 stocks)...")
+                print("🌅 Market Open Time Reached (09:15 AM IST)! Running Morning Analysis (Nifty 50 stocks)...")
                 run_job("morning")
                 morning_executed_today = True
 

@@ -142,7 +142,7 @@ def send_control_panel(chat_id: str):
         "🎛️ *INDIAN STOCK AI TRADING CONTROL PANEL* 🚀\n"
         "───────────────────────────\n"
         "Use the buttons below to operate the automated trading pipeline:\n\n"
-        "• 🌅 *Run Morning Prediction*: Analyze Indian stocks (< ₹500) with Gemini AI & Global News\n"
+        "• 🌅 *Run Morning Prediction*: Analyze Nifty 50 stocks with Gemini AI & Global News\n"
         "• 🔄 *Full Pipeline (Full Cycle)*: Run Complete Cycle (Morning Prediction + 1m Intraday Tracker + Evening Report)\n"
         "• 🧠 *Gemini AI Analysis*: Complete breakdown of selection bases, technical rationale & news impact for Top 2 stocks\n"
         "• 🌆 *Evening Report*: Post-market close P&L breakdown per share\n"
@@ -163,7 +163,7 @@ def register_bot_commands() -> bool:
     if not TELEGRAM_BOT_TOKEN:
         return False
     commands = [
-        {"command": "morning", "description": "🌅 Run Morning Prediction (< ₹500)"},
+        {"command": "morning", "description": "🌅 Run Morning Prediction (Nifty 50)"},
         {"command": "analysis", "description": "🧠 View Gemini AI Stock Selection & News Impact"},
         {"command": "full_pipeline", "description": "🔄 Run Full Pipeline Cycle (Morning + Monitor + Evening)"},
         {"command": "evening", "description": "🌆 Run Evening P&L Report & Retraining"},
@@ -211,7 +211,7 @@ def _execute_morning_command(chat_id: str, force: bool = False):
         send_telegram_message(
             f"⏳ *Running Morning Prediction for {date_str}...*\n"
             f"🔍 Fetching US Market Close (S&P/Nasdaq/Dow), Singapore Straits Times, and Moneycontrol/TOI news.\n"
-            f"🧠 Analyzing candidates (< ₹500) with Google Gemini AI for highest confidence picks. Please wait ~15-20 seconds...",
+            f"🧠 Analyzing Nifty 50 candidates with Google Gemini AI for highest confidence picks. Please wait ~15-20 seconds...",
             target_chat_id=chat_id
         )
     try:
@@ -247,7 +247,7 @@ def _execute_full_cycle_command(chat_id: str, force: bool = False):
         send_telegram_message(
             f"🔄 *Starting Full Pipeline Cycle for {date_str}...* 🚀\n"
             f"───────────────────────────\n"
-            f"• 🌅 *Phase 1:* Live Analysis & Profitable Stock Picks (< ₹500, Gemini AI + Market Status)\n"
+            f"• 🌅 *Phase 1:* Live Analysis & Profitable Stock Picks (Nifty 50, Gemini AI + Market Status)\n"
             f"• ⏱️ *Phase 2:* 1-Minute Live Intraday Tracking from Buy Time\n"
             f"• 🌆 *Phase 3:* Evening P&L Report & Retraining\n\n"
             f"⏳ Running live analysis now. Please wait ~15-20s...",
@@ -312,7 +312,7 @@ def _execute_analysis_command(chat_id: str):
     send_telegram_message(
         f"🧠 *Fetching Google Gemini AI Deep Stock Analysis for {date_str}...* 🔍\n"
         f"───────────────────────────\n"
-        f"• Reviewing selection bases for Top 2 stocks (< ₹500)\n"
+        f"• Reviewing selection bases for Top 2 Nifty 50 stocks\n"
         f"• Synthesizing global market cues (US & Singapore) and domestic headlines\n"
         f"• Compiling news impact & technical indicators for each stock\n\n"
         f"⏳ Processing now with Gemini 2.5 Flash. Please wait ~10-15s...",
@@ -443,8 +443,8 @@ def handle_telegram_message(msg: dict):
             f"🏛️ *Market Day:* {market_day_str}\n\n"
             f"{pipeline_status}\n\n"
             f"🧠 *Google Gemini AI:* {gemini_badge}\n"
-            f"🎯 *Universe:* Top Indian Stocks < ₹500 (Assumed ₹25k Allocation per Stock)\n"
-            f"⚡ *Strategy:* Pre-10am (+₹10) | Post-10am Expected (+₹{PROFIT_TARGET_INR:g}, Trailing SL: +₹{TRAILING_SL_PUSH_INR:g} on target, then +₹{TRAILING_SL_STEP_INR:g} per +₹1 rise) / Initial SL (-₹{STOP_LOSS_INR:g})\n"
+            f"🎯 *Universe:* Top Nifty 50 Stocks (Assumed ₹25k Allocation per Stock)\n"
+            f"⚡ *Strategy:* Pre-10am (+2.5%) | Post-10am Target (+0.8%, Trailing SL locks +0.4% profit on hit) / Initial SL (-0.8%)\n"
             f"───────────────────────────\n"
             f"Send `/morning` to run predictions, `/analysis` for Gemini deep dive, `/full_pipeline` for full cycle, or `/help` for commands."
         )
@@ -474,7 +474,7 @@ def handle_telegram_message(msg: dict):
         fallback_msg = (
             f"🤖 *Received:* `{text}`\n\n"
             "Here are the available actions:\n"
-            "• 🌅 `/morning` — Run Morning Prediction (< ₹500)\n"
+            "• 🌅 `/morning` — Run Morning Prediction (Nifty 50)\n"
             "• 🧠 `/analysis` — Gemini AI Stock Selection & News Analysis\n"
             "• 🔄 `/full_pipeline` — Run Full Pipeline (Morning + 1m Monitor + Evening)\n"
             "• 🌆 `/evening` — Evening P&L & Retraining\n"
@@ -577,7 +577,7 @@ def test_telegram_connection() -> bool:
         "🤖 *Tech Stock Gain Predictor Bot Connected!* 🎉\n"
         "Your Telegram channel/group is configured.\n\n"
         "Available Interactive Commands:\n"
-        "• `/morning` - Trigger Morning Prediction (< ₹500)\n"
+        "• `/morning` - Trigger Morning Prediction (Nifty 50)\n"
         "• `/start_pipeline` - Start daily automated trading\n"
         "• `/stop_pipeline` - Pause daily trading\n"
         "• `/status` - Check current status\n"

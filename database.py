@@ -92,6 +92,12 @@ def init_db():
             cursor.execute("ALTER TABLE predictions ADD COLUMN news_impact TEXT")
         if "entry_time" not in pred_cols:
             cursor.execute("ALTER TABLE predictions ADD COLUMN entry_time TEXT")
+        if "day_open" not in pred_cols:
+            cursor.execute("ALTER TABLE predictions ADD COLUMN day_open REAL DEFAULT 0.0")
+        if "day_high" not in pred_cols:
+            cursor.execute("ALTER TABLE predictions ADD COLUMN day_high REAL DEFAULT 0.0")
+        if "day_low" not in pred_cols:
+            cursor.execute("ALTER TABLE predictions ADD COLUMN day_low REAL DEFAULT 0.0")
 
         cursor.execute("PRAGMA table_info(outcomes)")
         out_cols = [col[1] for col in cursor.fetchall()]
@@ -111,6 +117,8 @@ def init_db():
             cursor.execute("ALTER TABLE outcomes ADD COLUMN total_pnl REAL DEFAULT 0.0")
         if "pnl_pct" not in out_cols:
             cursor.execute("ALTER TABLE outcomes ADD COLUMN pnl_pct REAL DEFAULT 0.0")
+        if "open_price" not in out_cols:
+            cursor.execute("ALTER TABLE outcomes ADD COLUMN open_price REAL DEFAULT 0.0")
         
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS model_retraining_log (
@@ -213,6 +221,12 @@ def save_predictions(date_str: str, predictions: List[Dict[str, Any]]) -> None:
                     rec['news_impact'] = p['news_impact']
                 if p.get('entry_time'):
                     rec['entry_time'] = p['entry_time']
+                if p.get('day_open') is not None:
+                    rec['day_open'] = float(p['day_open'])
+                if p.get('day_high') is not None:
+                    rec['day_high'] = float(p['day_high'])
+                if p.get('day_low') is not None:
+                    rec['day_low'] = float(p['day_low'])
                 records.append(rec)
             if records:
                 try:
@@ -247,8 +261,8 @@ def save_predictions(date_str: str, predictions: List[Dict[str, Any]]) -> None:
         for p in predictions:
             cursor.execute('''
                 INSERT INTO predictions 
-                (date, ticker, rank, starting_price, expected_gain_pct, target_price, stop_loss, confidence_score, signal_reasons, quantity, invested_amount, selection_basis, news_impact, entry_time)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (date, ticker, rank, starting_price, expected_gain_pct, target_price, stop_loss, confidence_score, signal_reasons, quantity, invested_amount, selection_basis, news_impact, entry_time, day_open, day_high, day_low)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 date_str,
                 p['ticker'],
@@ -263,7 +277,10 @@ def save_predictions(date_str: str, predictions: List[Dict[str, Any]]) -> None:
                 p.get('invested_amount', 0.0),
                 p.get('selection_basis', ''),
                 p.get('news_impact', ''),
-                p.get('entry_time', '')
+                p.get('entry_time', ''),
+                float(p.get('day_open') or p['starting_price']),
+                float(p.get('day_high') or p['starting_price']),
+                float(p.get('day_low') or p['starting_price'])
             ))
         conn.commit()
 
@@ -334,7 +351,8 @@ def save_outcomes(date_str: str, outcomes: List[Dict[str, Any]]) -> None:
                     'exit_time': o.get('exit_time', '15:30'),
                     'pnl_per_share': float(o.get('pnl_per_share', 0.0)),
                     'total_pnl': float(o.get('total_pnl', 0.0)),
-                    'pnl_pct': float(o.get('pnl_pct', 0.0))
+                    'pnl_pct': float(o.get('pnl_pct', 0.0)),
+                    'open_price': float(o.get('open_price') or o['starting_price'])
                 })
             if records:
                 try:
@@ -369,8 +387,8 @@ def save_outcomes(date_str: str, outcomes: List[Dict[str, Any]]) -> None:
             cursor.execute('''
                 INSERT INTO outcomes 
                 (date, ticker, starting_price, close_price, high_price, low_price, actual_gain_pct, max_gain_pct, status,
-                 quantity, invested_amount, exit_price, exit_reason, exit_time, pnl_per_share, total_pnl, pnl_pct)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 quantity, invested_amount, exit_price, exit_reason, exit_time, pnl_per_share, total_pnl, pnl_pct, open_price)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 date_str,
                 o['ticker'],
@@ -388,7 +406,8 @@ def save_outcomes(date_str: str, outcomes: List[Dict[str, Any]]) -> None:
                 o.get('exit_time', '15:30'),
                 o.get('pnl_per_share', 0.0),
                 o.get('total_pnl', 0.0),
-                o.get('pnl_pct', 0.0)
+                o.get('pnl_pct', 0.0),
+                float(o.get('open_price') or o['starting_price'])
             ))
         conn.commit()
 

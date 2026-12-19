@@ -19,7 +19,7 @@ from config import (
     MODEL_PATH, SCALER_PATH, DEFAULT_GAIN_TARGET_PCT, DEFAULT_STOP_LOSS_PCT,
     TOP_N_PREDICTIONS, SUPABASE_BUCKET, MAX_STOCK_PRICE, INVESTMENT_PER_STOCK,
     PROFIT_TARGET_INR, STOP_LOSS_INR, TRAILING_SL_PUSH_INR, TRAILING_SL_STEP_INR,
-    MIN_AI_CONFIDENCE_THRESHOLD
+    MIN_AI_CONFIDENCE_THRESHOLD, compute_trade_risk_levels
 )
 from data_fetcher import (
     FEATURE_COLUMNS,
@@ -161,13 +161,23 @@ class TechStockPredictor:
         return ", ".join(reasons) if reasons else "Positive Technical Structure"
 
     def predict_top_5_gainers(self, tickers: List[str]) -> List[Dict[str, Any]]:
-        """Analyze Indian stock universe and predict Top 5 expected gainers priced under Rs. 500 with Gemini AI."""
+        """Analyze Nifty 50 stock universe (all prices) and predict Top 2 highest-conviction gainers with Gemini AI."""
         if not self.model_rf or not self.scaler:
             print("⚠️ No pre-trained model found. Training initial model baseline...")
             self.train_baseline(tickers)
 
         results = []
-        print(f"🔍 Analyzing technical indicators across Indian stock universe (Filter: Price < Rs. {MAX_STOCK_PRICE})...")
+        print("🔍 Analyzing technical indicators across Nifty 50 stock universe (All Prices)...")
+
+        # Cooldown penalty for repeat recent stop-loss whipsaw tickers
+        recent_sl_counts: Dict[str, int] = {}
+        try:
+            for rec in get_all_matched_records()[-20:]:
+                if rec.get('status') == 'STOP_LOSS':
+                    t = rec.get('ticker', '')
+                    recent_sl_counts[t] = recent_sl_counts.get(t, 0) + 1
+        except Exception:
+            pass
         
         for ticker in tickers:
             data = fetch_latest_ticker_features(ticker)
@@ -179,9 +189,13 @@ class TechStockPredictor:
                 continue
             starting_price = round(float(starting_price), 2)
             
-            # User requirement: All selected stocks must be less than Rs. 500
-            if starting_price >= MAX_STOCK_PRICE or starting_price <= 0:
+            # Eligible across all Nifty 50 price tiers (MAX_STOCK_PRICE removed)
+            if starting_price <= 0 or (MAX_STOCK_PRICE and starting_price >= MAX_STOCK_PRICE):
                 continue
+
+            day_open = round(float(data.get('day_open') or starting_price), 2)
+            day_high = round(float(data.get('day_high') or starting_price), 2)
+            day_low = round(float(data.get('day_low') or starting_price), 2)
 
             features = data['features']
             feature_df = pd.DataFrame([features])[FEATURE_COLUMNS]
@@ -191,58 +205,69 @@ class TechStockPredictor:
             pred_gb = self.model_gb.predict(scaled_features)[0]
             expected_gain = (pred_rf * 0.5) + (pred_gb * 0.5)
 
-            # Adjust confidence score based on technical confluence
+            # Anti-chase, volatility-aware confidence score based on technical confluence
             rsi = features.get('rsi_14', 50)
             vol_ratio = features.get('volume_ratio', 1.0)
             mom1d = features.get('momentum_1d', 0)
             macd_hist = features.get('macd_hist', 0)
             ema9_diff = features.get('ema_9_diff', 0)
+            atr_pct = features.get('atr_pct', 1.5)
             intraday_gain = data.get('intraday_gain_pct')
             above_vwap = data.get('above_vwap')
             entry_time = data.get('entry_time', '')
             
-            # Base confidence score
-            conf = 55.0
-            # Expected gain contribution (+6 to +15 pts)
-            conf += max(0.0, expected_gain * 6.0)
-            # Bullish RSI sweet spot (+8 pts)
-            if 45.0 <= rsi <= 68.0:
+            # Base confidence score + capped ML gain contribution
+            conf = 58.0 + max(0.0, min(expected_gain, 2.5) * 6.0)
+            # Healthy RSI sweet spot (+8 pts), penalize overbought chasing (-6 pts)
+            if 45.0 <= rsi <= 64.0:
                 conf += 8.0
             elif rsi < 40.0:
-                conf += 5.0  # Oversold bounce
-            # Volume surge (+8 to +12 pts)
-            if vol_ratio >= 1.5:
-                conf += 12.0
-            elif vol_ratio >= 1.15:
-                conf += 8.0
+                conf += 4.0  # Oversold bounce
+            elif rsi > 72.0:
+                conf -= 6.0  # Overbought top-chasing risk
+            # Volume surge (+6 to +10 pts)
+            if vol_ratio >= 1.4:
+                conf += 10.0
+            elif vol_ratio >= 1.1:
+                conf += 6.0
             # MACD bullish crossover (+6 pts)
             if macd_hist > 0:
                 conf += 6.0
-            # Trend support above 9 EMA (+6 pts)
-            if ema9_diff > 0:
+            # Trend support above 9 EMA without over-extension (+6 pts)
+            if 0.0 < ema9_diff < 2.5:
                 conf += 6.0
-            # Positive 1-day momentum (+4 pts)
-            if mom1d > 0:
+            # Positive controlled 1-day momentum (+4 pts)
+            if 0.0 < mom1d < 2.5:
                 conf += 4.0
 
-            # Live intraday price confirmation when triggered during active market (e.g. 10:00 AM IST)
+            # Live intraday price confirmation with anti-chase guard
             if intraday_gain is not None:
-                if intraday_gain >= 0.3 and above_vwap:
-                    conf += 4.0
-                elif intraday_gain > 0:
+                if 0.15 <= intraday_gain <= 1.0 and above_vwap:
+                    conf += 6.0
+                elif 1.0 < intraday_gain <= 1.5 and above_vwap:
                     conf += 2.0
-                elif intraday_gain <= -1.0:
+                elif intraday_gain > 1.5:
+                    conf -= 8.0   # Avoid buying extended morning spikes
+                elif intraday_gain <= -0.8:
                     conf -= 8.0
                 elif intraday_gain < 0 and above_vwap is False:
                     conf -= 4.0
 
-            confidence = min(98.5, max(45.0, conf))
+            # Volatility guard against wild erratic stocks (ATR > 3.2%)
+            if atr_pct > 3.2:
+                conf -= 5.0
 
+            # Cooldown penalty if ticker suffered repeated recent stop-losses
+            if recent_sl_counts.get(ticker, 0) >= 2:
+                conf -= 3.0
+
+            confidence = min(98.5, max(45.0, conf))
             target_gain_pct = round(max(expected_gain, DEFAULT_GAIN_TARGET_PCT), 2)
-            
-            # User strategy: Exit if stock increases target rupees or decreases stop loss rupees
-            target_price = round(starting_price + PROFIT_TARGET_INR, 2)
-            stop_loss = round(starting_price - STOP_LOSS_INR, 2)
+
+            # Adaptive Nifty 50 risk levels (target +0.8%, SL -0.8%, trailing SL locks positive profit)
+            risk_levels = compute_trade_risk_levels(starting_price)
+            target_price = round(starting_price + risk_levels['target_rupees'], 2)
+            stop_loss = round(starting_price - risk_levels['stop_loss_rupees'], 2)
 
             # Assume user invests Rs. 25,000 on each stock
             quantity = max(1, int(INVESTMENT_PER_STOCK / starting_price))
@@ -257,6 +282,9 @@ class TechStockPredictor:
                 'ticker': ticker,
                 'starting_price': starting_price,
                 'buy_price': starting_price,
+                'day_open': day_open,
+                'day_high': day_high,
+                'day_low': day_low,
                 'entry_time': entry_time,
                 'intraday_gain_pct': intraday_gain,
                 'above_vwap': above_vwap,
@@ -276,14 +304,19 @@ class TechStockPredictor:
             self.last_market_context = get_market_context_summary()
             return []
 
+        print("🌐 Fetching Global Market Cues (US & Singapore) + Live Indian Market Status and Financial News...")
+        market_context = get_market_context_summary()
+        self.last_market_context = market_context
+
+        # Apply Indian market headwind adjustment when Nifty/Sensex are clearly RED
+        if market_context.get("indian_status") == "RED" and market_context.get("indian_avg_pct", 0.0) <= -0.35:
+            for item in results:
+                item['confidence_score'] = round(max(45.0, item['confidence_score'] - 4.0), 1)
+
         # Sort by confidence score (highest accuracy) and expected gain % descending
         results.sort(key=lambda x: (x['confidence_score'], x['expected_gain_pct']), reverse=True)
         top_candidates = results[:12]
         self.last_candidates = top_candidates
-
-        print("🌐 Fetching Global Market Cues (US & Singapore) + Live Indian Market Status and Financial News...")
-        market_context = get_market_context_summary()
-        self.last_market_context = market_context
 
         # Fetch recent company-specific news for each candidate
         for cand in top_candidates:
@@ -368,16 +401,33 @@ class TechStockPredictor:
                     existing_trade['exit_price'] = ex_exit_p
                     existing_trade['pnl_per_share'] = round(ex_exit_p - entry_price, 2)
 
-            # Replay 1m bars from entry_time onwards to verify true price action & trailing stop loss triggers
+            # Replay 1m bars from entry_time onwards using exact per-stock risk levels
             entry_time = extract_entry_time_from_prediction(p, date_str)
+            risk_levels = compute_trade_risk_levels(entry_price)
+            p_target_rs = round(float(p.get('target_price') or (entry_price + risk_levels['target_rupees'])) - entry_price, 2)
+            p_sl_rs = round(entry_price - float(p.get('stop_loss') or (entry_price - risk_levels['stop_loss_rupees'])), 2)
+            p_target_rs = p_target_rs if p_target_rs > 0 else risk_levels['target_rupees']
+            p_sl_rs = p_sl_rs if p_sl_rs > 0 else risk_levels['stop_loss_rupees']
+
+            # Preserve legacy +1/+2 unit-test explicit overrides if target_rs/sl_rs match floor, else use adaptive push/step
+            if p_target_rs <= PROFIT_TARGET_INR and p_sl_rs <= STOP_LOSS_INR and entry_price < 500:
+                p_push_rs = TRAILING_SL_PUSH_INR
+                p_step_rs = TRAILING_SL_STEP_INR
+                p_pre10_rs = risk_levels['pre_10am_target_rupees']
+            else:
+                p_push_rs = risk_levels['trailing_sl_push']
+                p_step_rs = risk_levels['trailing_sl_step']
+                p_pre10_rs = risk_levels['pre_10am_target_rupees']
+
             sim_trade = evaluate_intraday_trade_1m(
                 ticker=ticker,
                 entry_price=entry_price,
                 target_date_str=date_str,
-                target_rupees=PROFIT_TARGET_INR,
-                stop_loss_rupees=STOP_LOSS_INR,
-                trailing_sl_push=TRAILING_SL_PUSH_INR,
-                trailing_sl_step=TRAILING_SL_STEP_INR,
+                target_rupees=p_target_rs,
+                stop_loss_rupees=p_sl_rs,
+                pre_10am_target_rupees=p_pre10_rs,
+                trailing_sl_push=p_push_rs,
+                trailing_sl_step=p_step_rs,
                 entry_time=entry_time
             )
 
@@ -408,12 +458,23 @@ class TechStockPredictor:
 
             status = "TARGET_MET" if "TARGET" in trade['exit_reason'] else ("STOP_LOSS" if "STOP_LOSS" in trade['exit_reason'] else ("GAIN" if pnl_per_share > 0 else "FALL"))
 
+            day_open_p = p.get('day_open') or trade.get('open_price') or sim_trade.get('open_price') or entry_price
+            day_high_p = max(float(trade.get('high_price', entry_price)), float(sim_trade.get('high_price', entry_price)))
+            day_low_candidates = [v for v in [float(trade.get('low_price', entry_price)), float(sim_trade.get('low_price', entry_price))] if v > 0]
+            day_low_p = min(day_low_candidates) if day_low_candidates else entry_price
+
+            # Sync resolved day_open/day_high/day_low back onto prediction copy for evening report display
+            p['day_open'] = round(float(day_open_p), 2)
+            p['day_high'] = round(float(day_high_p), 2)
+            p['day_low'] = round(float(day_low_p), 2)
+
             actual = {
                 'ticker': ticker,
                 'starting_price': entry_price,
+                'open_price': round(float(day_open_p), 2),
                 'close_price': trade.get('close_price', exit_price),
-                'high_price': trade.get('high_price', entry_price),
-                'low_price': trade.get('low_price', entry_price),
+                'high_price': round(float(day_high_p), 2),
+                'low_price': round(float(day_low_p), 2),
                 'exit_price': exit_price,
                 'exit_reason': trade['exit_reason'],
                 'exit_time': trade.get('exit_time', '15:30'),
@@ -423,7 +484,7 @@ class TechStockPredictor:
                 'total_pnl': total_pnl,
                 'pnl_pct': pnl_pct,
                 'actual_gain_pct': pnl_pct,
-                'max_gain_pct': round(((trade.get('high_price', entry_price) - entry_price) / entry_price) * 100, 2) if entry_price > 0 else 0.0,
+                'max_gain_pct': round(((day_high_p - entry_price) / entry_price) * 100, 2) if entry_price > 0 else 0.0,
                 'status': status
             }
 

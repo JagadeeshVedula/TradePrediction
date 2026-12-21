@@ -129,6 +129,8 @@ def generate_evening_report_markdown(date_str: str, summary: Dict[str, Any]) -> 
             day_high = float(actual.get('high_price') or p.get('day_high') or max(buy_p, exit_p))
             day_low_raw = float(actual.get('low_price') or p.get('day_low') or min(buy_p, exit_p))
             day_low = day_low_raw if day_low_raw > 0 else min(buy_p, exit_p)
+            raw_close_p = actual.get('close_price')
+            close_p = float(raw_close_p) if (raw_close_p is not None and float(raw_close_p) > 0) else exit_p
 
             exit_reason = actual.get('exit_reason') or 'MARKET_CLOSE'
             exit_time = actual.get('exit_time') or '15:30'
@@ -174,7 +176,7 @@ def generate_evening_report_markdown(date_str: str, summary: Dict[str, Any]) -> 
             lines.append(f"*{p.get('rank', 1)}. {ticker}*  {status_badge}")
             lines.append(f"  • *Starting Price (Open):* {curr}{day_open:.2f} | *{buy_lbl}:* {curr}{buy_p:.2f}")
             lines.append(f"  • *Day High Price:* {curr}{day_high:.2f} | *Day Lowest Price:* {curr}{day_low:.2f}")
-            lines.append(f"  • *Exit Price:* {curr}{exit_p:.2f} (Time: {exit_time})")
+            lines.append(f"  • *Exit Price:* {curr}{exit_p:.2f} (Time: {exit_time}) | *Closing Price:* {curr}{close_p:.2f}")
             lines.append(f"  • *Quantity Bought:* {qty} shares @ ₹25,000 allocation ({curr}{inv_amt:,.2f})")
             clean_reason = exit_reason.replace('_', ' ')
             lines.append(f"  • *Exit Reason:* _{clean_reason}_")

@@ -462,8 +462,10 @@ class TechStockPredictor:
             day_high_p = max(float(trade.get('high_price', entry_price)), float(sim_trade.get('high_price', entry_price)))
             day_low_candidates = [v for v in [float(trade.get('low_price', entry_price)), float(sim_trade.get('low_price', entry_price))] if v > 0]
             day_low_p = min(day_low_candidates) if day_low_candidates else entry_price
+            sim_has_market_data = sim_trade and sim_trade.get('exit_reason') not in ('SESSION_PENDING', 'MARKET_NOT_OPEN_YET', '', None)
+            day_close_p = float(sim_trade['close_price']) if (sim_has_market_data and sim_trade.get('close_price')) else float(trade.get('close_price') or exit_price)
 
-            # Sync resolved day_open/day_high/day_low back onto prediction copy for evening report display
+            # Sync resolved day_open/day_high/day_low/day_close back onto prediction copy for evening report display
             p['day_open'] = round(float(day_open_p), 2)
             p['day_high'] = round(float(day_high_p), 2)
             p['day_low'] = round(float(day_low_p), 2)
@@ -472,7 +474,7 @@ class TechStockPredictor:
                 'ticker': ticker,
                 'starting_price': entry_price,
                 'open_price': round(float(day_open_p), 2),
-                'close_price': trade.get('close_price', exit_price),
+                'close_price': round(float(day_close_p), 2),
                 'high_price': round(float(day_high_p), 2),
                 'low_price': round(float(day_low_p), 2),
                 'exit_price': exit_price,

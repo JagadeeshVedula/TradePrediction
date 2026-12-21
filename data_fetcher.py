@@ -636,7 +636,7 @@ def evaluate_intraday_trade_1m(
         'exit_price': exit_price,
         'high_price': round(max(full_day_high, high_seen), 2),
         'low_price': round(min(full_day_low, low_seen), 2),
-        'close_price': round(_to_scalar(matching_bars.iloc[-1]['Close']), 2),
+        'close_price': round(_to_scalar(day_bars.iloc[-1]['Close']), 2) if not day_bars.empty else round(_to_scalar(matching_bars.iloc[-1]['Close']), 2),
         'exit_reason': exit_reason,
         'exit_time': exit_time,
         'pnl_per_share': pnl_per_share

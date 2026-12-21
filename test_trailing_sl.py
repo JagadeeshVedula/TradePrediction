@@ -904,8 +904,9 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
         evening_md = generate_evening_report_markdown("2026-12-18", evening_summary)
         for expected_txt in [
             "Nifty 50", "Starting Price (Open)", "Purchased Price (@ 10:00)",
-            "Day High Price", "Day Lowest Price", "1312.00", "1320.50", "1335.00", "1309.50",
-            "3835.00", "3850.00", "3890.00", "3828.00"
+            "Day High Price", "Day Lowest Price", "Closing Price",
+            "1312.00", "1320.50", "1335.00", "1309.50", "1331.00",
+            "3835.00", "3850.00", "3890.00", "3828.00", "3880.00"
         ]:
             self.assertIn(expected_txt, evening_md)
 

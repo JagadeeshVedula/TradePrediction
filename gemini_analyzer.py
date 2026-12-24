@@ -176,14 +176,14 @@ def analyze_and_rank_predictions_with_gemini(
 
     prompt = f"""
 You are an elite Wall Street & Dalal Street Quantitative Market Strategist and AI Trading Engine.
-Your task is to select the TOP {TOP_N_PREDICTIONS} NIFTY 50 STOCKS (All Price Ranges) with the HIGHEST CONFIDENCE AND ACCURACY for intraday trading today on the National Stock Exchange (NSE), evaluated right now at the live `buy_price`.
+Your task is to select up to TOP {TOP_N_PREDICTIONS} INDIAN STOCKS (< ₹500) with the HIGHEST CONFIDENCE AND ACCURACY (>= {MIN_AI_CONFIDENCE_THRESHOLD:.0f}%) for intraday trading today on the National Stock Exchange (NSE), evaluated right now at the live `buy_price`.
 
 ### INTRADAY TRADING STRATEGY RULES:
-- Universe: All 50 Nifty 50 constituent stocks (no price limit).
+- Universe: All liquid NSE stocks priced strictly under ₹500.
 - Assumed Capital Allocation: ₹25,000 per stock (entered at the current live `buy_price`).
 - Risk & Exit Strategy:
   * Pre-10:00 AM IST: Early target exit at +2.5% (min +₹10.00).
-  * Post-10:00 AM IST: Target at +{PROFIT_TARGET_PCT*100:.1f}% above `buy_price`; Initial Stop-Loss is -{STOP_LOSS_PCT*100:.1f}% below `buy_price`. Upon hitting Target, SL immediately locks +{TRAILING_LOCK_PCT*100:.1f}% profit and trails +{TRAILING_STEP_PCT*100:.2f}% upward.
+  * Post-10:00 AM IST: Target at +{PROFIT_TARGET_PCT*100:.1f}% above `buy_price` (min +₹1.00); Initial Stop-Loss is -{STOP_LOSS_PCT*100:.1f}% below `buy_price` (min -₹1.00). Upon hitting Target, SL immediately locks +{TRAILING_LOCK_PCT*100:.1f}% profit and trails +{TRAILING_STEP_PCT*100:.2f}% upward.
 
 ### LIVE MARKET STATUS (INDIAN & GLOBAL CUES):
 Indian Market Status: {ind_status} ({ind_avg:+.2f}%) | Global Cues Status: {glob_status} ({glob_avg:+.2f}%) | Overall Tone: {market_context.get("overall_tone", "NEUTRAL")}
@@ -192,25 +192,25 @@ Indian Market Status: {ind_status} ({ind_avg:+.2f}%) | Global Cues Status: {glob
 ### DOMESTIC FINANCIAL NEWS (MONEYCONTROL & TIMES OF INDIA):
 {market_context.get("formatted_news_text", "No breaking headlines.")}
 
-### TECHNICAL CANDIDATE NIFTY 50 STOCKS (Pre-screened):
+### TECHNICAL CANDIDATE STOCKS UNDER ₹500 (Pre-screened):
 {json.dumps(candidate_summary, indent=2)}
 
 ### INSTRUCTIONS:
-1. Synthesize Global & Indian Cues: If Indian Markets (Nifty/Sensex) are RED or choppy, apply strict capital-preservation discipline and score below 93% unless a stock shows clear relative strength above VWAP.
+1. Synthesize Global & Indian Cues: If Indian Markets (Nifty/Sensex) are RED or choppy, apply capital-preservation discipline and score below 90% unless a stock shows clear relative strength above VWAP.
 2. Eliminate Overextended & High-Noise Risks: Avoid stocks already up > +1.5% intraday (top chasing), overbought RSI (>72), or wild volatility (`atr_pct` > 3.2%) where stop-loss whipsaws are likely.
-3. Select the TOP {TOP_N_PREDICTIONS} Highest-Confidence Winners: Pick the {TOP_N_PREDICTIONS} Nifty 50 stocks with clean technical alignment (RSI 45-64, volume support, positive MACD, above VWAP) + favorable macro/news tailwind.
+3. Select up to TOP {TOP_N_PREDICTIONS} Highest-Confidence Winners: Pick the strongest stocks under ₹500 with clean technical alignment (RSI 45-64, volume support, positive MACD, above VWAP) + favorable macro/news tailwind.
 4. Assign an Objective AI Confidence Score (0.0% to 100.0%):
-   - ONLY assign >95.0% (e.g. 95.5% - 98.5%) when Indian market tone supports long trades, technicals & VWAP align cleanly, and risk-reward (`atr_pct` vs SL) is favorable.
-   - If Indian markets are RED/weak, breadth is poor, or setups look extended/choppy, assign 70.0% - 92.5% so capital is preserved.
+   - Assign >= {MIN_AI_CONFIDENCE_THRESHOLD:.0f}% (e.g. 90.0% - 98.5%) when technicals & VWAP align cleanly, intraday setup is favorable, and stop-loss whipsaw risk is controlled. Any stock scoring >= 90.0% will be traded.
+   - If Indian markets are RED/weak, breadth is poor, or setups look extended/choppy, assign below {MIN_AI_CONFIDENCE_THRESHOLD:.0f}% (e.g. 70.0% - 88.5%) so capital is preserved.
 5. Provide a crisp, high-impact `signal_reasons` for each (15-20 words max highlighting catalyst, news link, and technical momentum).
 
 ### OUTPUT FORMAT:
-Return ONLY a valid JSON array of exactly {TOP_N_PREDICTIONS} objects in this structure:
+Return ONLY a valid JSON array of up to {TOP_N_PREDICTIONS} objects in this structure:
 [
   {{
     "rank": 1,
     "ticker": "TICKER.NS",
-    "confidence_score": 96.5,
+    "confidence_score": 92.5,
     "expected_gain_pct": 2.8,
     "signal_reasons": "US metal rally tailwind + Heavy volume breakout & Bullish MACD crossover",
     "catalyst": "Global commodity rally & domestic PSU demand",
@@ -288,12 +288,12 @@ Return ONLY a valid JSON array of exactly {TOP_N_PREDICTIONS} objects in this st
         if isinstance(market_context, dict):
             market_context["_evaluated_picks"] = final_picks
 
-        qualifying_picks = [p for p in final_picks if p.get("confidence_score", 0.0) > MIN_AI_CONFIDENCE_THRESHOLD]
-        if len(qualifying_picks) >= TOP_N_PREDICTIONS:
+        qualifying_picks = [p for p in final_picks if p.get("confidence_score", 0.0) >= MIN_AI_CONFIDENCE_THRESHOLD]
+        if qualifying_picks:
             return qualifying_picks[:TOP_N_PREDICTIONS]
         else:
-            print(f"⚠️ [Gemini AI]: Only {len(qualifying_picks)}/{TOP_N_PREDICTIONS} stocks met >{MIN_AI_CONFIDENCE_THRESHOLD:.0f}% confidence threshold.")
-            return qualifying_picks
+            print(f"⚠️ [Gemini AI]: 0/{TOP_N_PREDICTIONS} stocks met >={MIN_AI_CONFIDENCE_THRESHOLD:.0f}% confidence threshold.")
+            return []
 
     print("⚠️ [Gemini AI]: Could not parse complete selection from Gemini output. Falling back to quantitative ranking.")
     return _fallback_quantitative_ranking(candidates, market_context)
@@ -332,8 +332,8 @@ def _fallback_quantitative_ranking(
     if isinstance(market_context, dict):
         market_context["_evaluated_picks"] = top_picks
 
-    qualifying = [p for p in top_picks if p.get("confidence_score", 0.0) > MIN_AI_CONFIDENCE_THRESHOLD]
-    return qualifying[:TOP_N_PREDICTIONS] if len(qualifying) >= TOP_N_PREDICTIONS else qualifying
+    qualifying = [p for p in top_picks if p.get("confidence_score", 0.0) >= MIN_AI_CONFIDENCE_THRESHOLD]
+    return qualifying[:TOP_N_PREDICTIONS]
 
 
 def generate_unconfident_market_analysis_markdown(
@@ -344,7 +344,7 @@ def generate_unconfident_market_analysis_markdown(
     saved_notes: str = ""
 ) -> str:
     """
-    Build a detailed alert when AI is not confident (< 2 stocks > 95% confidence):
+    Build a detailed alert when AI is not confident (no stock >= 90% confidence):
     Includes exact 'AI is not confident for todays market' alert,
     Indian & Global Market Status (GREEN / RED), and Gemini AI market & candidate analysis.
     """
@@ -362,7 +362,7 @@ def generate_unconfident_market_analysis_markdown(
     lines = []
     lines.append(f"⚠️ *AI Trading Alert ({date_str} @ {now_ist_str}):*")
     lines.append("🛡️ *AI is not confident for todays market.*")
-    lines.append(f"No {TOP_N_PREDICTIONS} stocks met the required >{MIN_AI_CONFIDENCE_THRESHOLD:.0f}% confidence threshold for intraday trading.")
+    lines.append(f"No stocks (< ₹500) met the required >= {MIN_AI_CONFIDENCE_THRESHOLD:.0f}% confidence threshold for intraday trading.")
     lines.append("💰 Capital is 100% preserved. No trades recommended today.")
     lines.append("───────────────────────────")
 
@@ -397,10 +397,10 @@ def generate_unconfident_market_analysis_markdown(
             for c in screened[:4]
         ]
         prompt = f"""
-You are an elite NSE Quantitative Strategist. No {TOP_N_PREDICTIONS} Nifty 50 stocks met the strict >{MIN_AI_CONFIDENCE_THRESHOLD:.0f}% confidence threshold on {date_str} ({now_ist_str}).
+You are an elite NSE Quantitative Strategist. No stocks under ₹500 met the >= {MIN_AI_CONFIDENCE_THRESHOLD:.0f}% confidence threshold on {date_str} ({now_ist_str}).
 Summarize in 3 crisp bullet points WHY the AI is cautious/not confident right now:
 1. Live Market Status Assessment (Indian Nifty/Sensex Green/Red & Global Cues)
-2. Top Screened Candidates Risk Assessment (why their technicals/momentum/news fell short of >95% conviction)
+2. Top Screened Candidates Risk Assessment (why their technicals/momentum/news fell short of {MIN_AI_CONFIDENCE_THRESHOLD:.0f}% conviction)
 3. Capital Preservation Verdict for today
 
 MARKET SUMMARY:
@@ -411,7 +411,7 @@ Global Status: {market_context.get('global_status', 'NEUTRAL')} ({market_context
 NEWS:
 {market_context.get('formatted_news_text', 'No major breaking news.')}
 
-TOP SCREENED NIFTY 50 STOCKS:
+TOP SCREENED STOCKS (< ₹500):
 {json.dumps(cand_brief, indent=2)}
 
 Return clean bullet text only (no JSON, max 120 words).
@@ -430,7 +430,7 @@ Return clean bullet text only (no JSON, max 120 words).
             glob_p = market_context.get("global_avg_pct", 0.0)
             gemini_verdict = (
                 f"• *Market Sentiment:* Indian markets are *{ind_s}* ({ind_p:+.2f}%) while global cues are *{glob_s}* ({glob_p:+.2f}%).\n"
-                f"• *Conviction Gap:* Screened Nifty 50 stocks lacked sufficient breakout alignment (volume surge + intraday VWAP strength + low whipsaw risk) to satisfy the >{MIN_AI_CONFIDENCE_THRESHOLD:.0f}% safety threshold.\n"
+                f"• *Conviction Gap:* Screened stocks under ₹500 lacked sufficient breakout alignment (volume surge + intraday VWAP strength + low whipsaw risk) to satisfy the >= {MIN_AI_CONFIDENCE_THRESHOLD:.0f}% safety threshold.\n"
                 f"• *Action:* Preserving 100% capital rather than forcing low-conviction trades."
             )
 
@@ -438,7 +438,7 @@ Return clean bullet text only (no JSON, max 120 words).
 
     if screened:
         lines.append("")
-        lines.append("📋 *Top Screened Nifty 50 Stocks Evaluated:*")
+        lines.append("📋 *Top Screened Stocks Evaluated (< ₹500):*")
         for c in screened[:3]:
             t = c.get("ticker", "")
             p_val = c.get("buy_price", c.get("starting_price", 0.0))
@@ -485,7 +485,7 @@ def generate_gemini_analysis_markdown(
 
     lines = []
     lines.append("🧠 *GOOGLE GEMINI AI — DEEP STOCK SELECTION ANALYSIS* 🚀")
-    lines.append(f"📅 *Date:* `{date_str}` | *Universe:* Nifty 50 Stocks (All Prices)")
+    lines.append(f"📅 *Date:* `{date_str}` | *Universe:* Indian Stocks (< ₹500)")
     lines.append("───────────────────────────")
 
     # Section 1: Live Indian & Global Market Status (GREEN / RED)
@@ -553,10 +553,10 @@ def generate_gemini_analysis_markdown(
 
     lines.append("───────────────────────────")
     lines.append("⚙️ *SELECTION METHODOLOGY TRANSPARENCY:*")
-    lines.append("1. *Universe Filter:* Screened all 50 Nifty 50 stocks across all price ranges.")
+    lines.append("1. *Universe Filter:* Screened all liquid NSE stocks priced strictly under ₹500.")
     lines.append("2. *Quantitative ML Model:* Screened technical indicators (RSI, MACD, Volume Surge, ATR, Anti-Chase Momentum).")
     lines.append("3. *Macro & News Ingestion:* Live Indian (Nifty/Sensex) + US/Asian index cues and RSS news fed into Gemini 2.5 Flash.")
-    lines.append(f"4. *AI Synthesis:* Gemini analyzed news tailwinds vs downside volatility risk to pick the Top {len(predictions)} with highest conviction.")
+    lines.append(f"4. *AI Synthesis:* Gemini analyzed news tailwinds vs downside volatility risk to pick stocks >= {MIN_AI_CONFIDENCE_THRESHOLD:.0f}% conviction (up to Top {TOP_N_PREDICTIONS}).")
     lines.append(f"5. *Intraday Trade Rules:* Assumed ₹25k allocation; Post-10:00 AM Target +{PROFIT_TARGET_PCT*100:.1f}% / Initial SL -{STOP_LOSS_PCT*100:.1f}% (Trailing SL locks +{TRAILING_LOCK_PCT*100:.1f}% profit on hit).")
 
     return "\n".join(lines)
@@ -621,8 +621,8 @@ def run_gemini_deep_analysis(date_str: Optional[str] = None) -> str:
             f"Please run morning prediction (/morning) first so Gemini can analyze today's chosen picks."
         )
 
-    # If predictions exist for date, check if they meet confidence threshold
-    if predictions and len(predictions) < TOP_N_PREDICTIONS:
+    # If predictions exist, ensure at least 1 meets minimum threshold
+    if predictions and all(float(p.get('confidence_score', MIN_AI_CONFIDENCE_THRESHOLD)) < MIN_AI_CONFIDENCE_THRESHOLD for p in predictions):
         return generate_unconfident_market_analysis_markdown(
             date_str,
             market_context=get_market_context_summary(),
@@ -639,7 +639,7 @@ def run_gemini_deep_analysis(date_str: Optional[str] = None) -> str:
     api_key = get_gemini_api_key()
     if predictions and is_gemini_configured():
         prompt = f"""
-You are an expert Dalal Street stock strategist. Explain in detail the exact selection bases and news impact for these Top {len(predictions)} Nifty 50 stocks predicted for trading on {date_str}:
+You are an expert Dalal Street stock strategist. Explain in detail the exact selection bases and news impact for these Top {len(predictions)} Indian stocks (< ₹500) predicted for trading on {date_str}:
 
 STOCKS:
 {json.dumps([{ 'ticker': p['ticker'], 'starting_price': p['starting_price'], 'signal_reasons': p.get('signal_reasons', '') } for p in predictions], indent=2)}

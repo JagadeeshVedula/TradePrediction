@@ -135,6 +135,59 @@ def extract_entry_time_from_prediction(pred: Dict[str, Any], date_str: str) -> O
     return None
 
 
+_BATCH_DAILY_CACHE: Dict[str, pd.DataFrame] = {}
+_BATCH_1M_CACHE: Dict[str, pd.DataFrame] = {}
+
+
+def prefetch_universe_market_data(tickers: list) -> None:
+    """
+    Batch-download 6mo 1d and (during trading hours) 1d 1m bars for all candidate tickers
+    so scanning 80+ sub-Rs. 500 stocks runs in ~5 seconds instead of 160 sequential requests.
+    """
+    global _BATCH_DAILY_CACHE, _BATCH_1M_CACHE
+    _BATCH_DAILY_CACHE = {}
+    _BATCH_1M_CACHE = {}
+    if not tickers:
+        return
+
+    norm_tickers = list(dict.fromkeys(normalize_ticker(t) for t in tickers))
+    ist = ZoneInfo("Asia/Kolkata")
+    now_ist = datetime.datetime.now(ist)
+    is_trading_hours = (
+        now_ist.weekday() < 5
+        and (now_ist.hour > 9 or (now_ist.hour == 9 and now_ist.minute >= 15))
+        and (now_ist.hour < 15 or (now_ist.hour == 15 and now_ist.minute <= 30))
+    )
+
+    try:
+        bulk_1d = yf.download(norm_tickers, period="6mo", interval="1d", group_by="ticker", progress=False)
+        eligible_for_1m = []
+        if not bulk_1d.empty:
+            for t in norm_tickers:
+                try:
+                    t_df = bulk_1d[t].dropna(how="all") if isinstance(bulk_1d.columns, pd.MultiIndex) else bulk_1d
+                    if not t_df.empty and len(t_df) >= 35:
+                        _BATCH_DAILY_CACHE[t] = t_df.copy()
+                        last_c = _to_scalar(t_df["Close"].iloc[-1])
+                        if MAX_STOCK_PRICE is None or pd.isna(last_c) or last_c < MAX_STOCK_PRICE * 1.15:
+                            eligible_for_1m.append(t)
+                except Exception:
+                    continue
+
+        if is_trading_hours and eligible_for_1m:
+            bulk_1m = yf.download(eligible_for_1m, period="1d", interval="1m", group_by="ticker", progress=False)
+            if not bulk_1m.empty:
+                for t in eligible_for_1m:
+                    try:
+                        t_1m = bulk_1m[t].dropna(how="all") if isinstance(bulk_1m.columns, pd.MultiIndex) else bulk_1m
+                        if not t_1m.empty:
+                            _BATCH_1M_CACHE[t] = t_1m.copy()
+                    except Exception:
+                        continue
+    except Exception:
+        pass
+
+
 def fetch_latest_ticker_features(ticker: str, lookback_days: int = 120) -> Optional[Dict[str, Any]]:
     """
     Fetch latest data for an Indian stock ticker and extract latest feature row + live buy price.
@@ -153,7 +206,10 @@ def fetch_latest_ticker_features(ticker: str, lookback_days: int = 120) -> Optio
     )
 
     try:
-        df = yf.download(ticker, period="6mo", interval="1d", progress=False)
+        if ticker in _BATCH_DAILY_CACHE:
+            df = _BATCH_DAILY_CACHE[ticker].copy()
+        else:
+            df = yf.download(ticker, period="6mo", interval="1d", progress=False)
         if df.empty or len(df) < 35:
             return None
 
@@ -166,11 +222,20 @@ def fetch_latest_ticker_features(ticker: str, lookback_days: int = 120) -> Optio
         day_low = None
         intraday_gain_pct = None
         above_vwap = None
+        prelim_close = _to_scalar(df['Close'].iloc[-1])
 
-        # During live market hours, inspect 1m intraday bars for ALL Nifty 50 stocks (no price cap)
+        # Skip fetching 1m bars if stock is well above MAX_STOCK_PRICE (< Rs. 500)
+        within_price_band = (MAX_STOCK_PRICE is None) or pd.isna(prelim_close) or (prelim_close < MAX_STOCK_PRICE * 1.15)
+        if not within_price_band:
+            return None
+
+        # During live market hours, inspect 1m intraday bars
         if is_trading_hours:
             try:
-                df_1m = yf.download(ticker, period="1d", interval="1m", progress=False)
+                if ticker in _BATCH_1M_CACHE:
+                    df_1m = _BATCH_1M_CACHE[ticker].copy()
+                else:
+                    df_1m = yf.download(ticker, period="1d", interval="1m", progress=False)
                 if not df_1m.empty:
                     if isinstance(df_1m.columns, pd.MultiIndex):
                         df_1m.columns = df_1m.columns.get_level_values(0)
@@ -337,6 +402,10 @@ def fetch_market_close_actuals(ticker: str, target_date_str: str) -> Optional[Di
             
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
+
+        df = df.dropna(subset=['Open', 'Close', 'High', 'Low'])
+        if df.empty:
+            return None
 
         df.index = pd.to_datetime(df.index)
         matching_rows = df[df.index.strftime('%Y-%m-%d') == target_date_str]

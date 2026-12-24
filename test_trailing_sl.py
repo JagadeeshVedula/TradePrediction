@@ -11,7 +11,7 @@ if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
 from config import (
     TOP_N_PREDICTIONS, PROFIT_TARGET_INR, STOP_LOSS_INR,
     TRAILING_SL_PUSH_INR, TRAILING_SL_STEP_INR, MIN_AI_CONFIDENCE_THRESHOLD,
-    MAX_STOCK_PRICE, NIFTY_50_TICKERS
+    MAX_STOCK_PRICE, DEFAULT_INDIAN_TICKERS
 )
 from data_fetcher import evaluate_intraday_trade_1m, fetch_latest_ticker_features, FEATURE_COLUMNS
 from reporter import generate_morning_report_markdown, generate_evening_report_markdown
@@ -22,10 +22,11 @@ from market_calendar import is_market_holiday, get_next_trading_day, format_mark
 
 class TestTrailingStopLossAndPipeline(unittest.TestCase):
 
-    def test_top_n_is_2_and_threshold_95(self):
-        """Verify Top 2 picks, >95% confidence threshold, and +1 target / +1 trailing SL config."""
+    def test_top_n_is_2_and_threshold_90_and_max_500(self):
+        """Verify Top 2 max picks, >=90% confidence threshold, < Rs. 500 filter, and +1 SL config."""
         self.assertEqual(TOP_N_PREDICTIONS, 2)
-        self.assertEqual(MIN_AI_CONFIDENCE_THRESHOLD, 95.0)
+        self.assertEqual(MIN_AI_CONFIDENCE_THRESHOLD, 90.0)
+        self.assertEqual(MAX_STOCK_PRICE, 500.0)
         self.assertEqual(PROFIT_TARGET_INR, 1.0)
         self.assertEqual(STOP_LOSS_INR, 1.0)
         self.assertEqual(TRAILING_SL_PUSH_INR, 1.0)
@@ -325,18 +326,18 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
         self.assertIn("BEL.NS", report)
         self.assertIn("TOP 2 PICKS", report)
 
-    def test_ai_not_confident_when_below_95_threshold(self):
+    def test_ai_not_confident_when_below_90_threshold(self):
         """
-        Verify that if fewer than 2 stocks achieve >95% confidence,
+        Verify that if no stocks achieve >=90% confidence,
         the system responds with 'AI is not confident for todays market'.
         """
         predictor = TechStockPredictor()
         dummy_features = {col: 1.0 for col in FEATURE_COLUMNS}
-        sub_95_picks = [
-            {'ticker': 'WIPRO.NS', 'starting_price': 420.0, 'expected_gain_pct': 2.0, 'confidence_score': 94.0},
-            {'ticker': 'NTPC.NS', 'starting_price': 350.0, 'expected_gain_pct': 1.8, 'confidence_score': 92.5}
+        sub_90_picks = [
+            {'ticker': 'WIPRO.NS', 'starting_price': 189.0, 'expected_gain_pct': 2.0, 'confidence_score': 88.5},
+            {'ticker': 'NTPC.NS', 'starting_price': 318.0, 'expected_gain_pct': 1.8, 'confidence_score': 85.0}
         ]
-        with patch('ml_model.analyze_and_rank_predictions_with_gemini', return_value=sub_95_picks):
+        with patch('ml_model.analyze_and_rank_predictions_with_gemini', return_value=sub_90_picks):
             with patch('ml_model.get_market_context_summary', return_value={'overall_tone': 'NEUTRAL'}):
                 with patch('ml_model.fetch_stock_specific_news', return_value=[]):
                     with patch('ml_model.fetch_latest_ticker_features', return_value={'starting_price': 400.0, 'features': dummy_features}):
@@ -360,29 +361,29 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
                 res_analysis = run_gemini_deep_analysis("2026-11-06")
                 self.assertIn("AI is not confident for todays market", res_analysis)
 
-    def test_ai_confident_when_stocks_above_95_threshold(self):
+    def test_ai_confident_when_stock_is_exactly_90_or_above(self):
         """
-        Verify that stocks with >95% confidence are successfully accepted and ranked.
+        Verify that stocks with exact 90.0% confidence (and >90%) are bought,
+        even if only 1 stock qualifies >= 90.0%.
         """
         dummy_features = {col: 1.0 for col in FEATURE_COLUMNS}
-        high_conf_picks = [
-            {'ticker': 'TATASTEEL.NS', 'starting_price': 150.0, 'expected_gain_pct': 2.5, 'confidence_score': 96.5},
-            {'ticker': 'BEL.NS', 'starting_price': 280.0, 'expected_gain_pct': 2.2, 'confidence_score': 95.8}
+        picks_90 = [
+            {'ticker': 'TATASTEEL.NS', 'starting_price': 159.0, 'expected_gain_pct': 2.5, 'confidence_score': 90.0},
+            {'ticker': 'BEL.NS', 'starting_price': 426.0, 'expected_gain_pct': 2.2, 'confidence_score': 87.5}
         ]
         predictor = TechStockPredictor()
-        with patch('ml_model.analyze_and_rank_predictions_with_gemini', return_value=high_conf_picks):
+        with patch('ml_model.analyze_and_rank_predictions_with_gemini', return_value=picks_90):
             with patch('ml_model.get_market_context_summary', return_value={'overall_tone': 'BULLISH'}):
                 with patch('ml_model.fetch_stock_specific_news', return_value=[]):
-                    with patch('ml_model.fetch_latest_ticker_features', return_value={'starting_price': 150.0, 'features': dummy_features}):
+                    with patch('ml_model.fetch_latest_ticker_features', return_value={'starting_price': 159.0, 'features': dummy_features}):
                         with patch.object(predictor, 'model_rf', MagicMock(predict=MagicMock(return_value=[2.0]))):
                             with patch.object(predictor, 'model_gb', MagicMock(predict=MagicMock(return_value=[2.0]))):
                                 with patch.object(predictor, 'scaler', MagicMock(transform=MagicMock(return_value=[[1]*len(FEATURE_COLUMNS)]))):
                                     picks = predictor.predict_top_5_gainers(['TATASTEEL.NS', 'BEL.NS'])
 
-        self.assertEqual(len(picks), 2)
+        self.assertEqual(len(picks), 1)
         self.assertEqual(picks[0]['ticker'], 'TATASTEEL.NS')
-        self.assertGreater(picks[0]['confidence_score'], 95.0)
-        self.assertGreater(picks[1]['confidence_score'], 95.0)
+        self.assertEqual(picks[0]['confidence_score'], 90.0)
 
     def test_evening_mode_no_predictions_does_not_mutate_or_rerun_morning(self):
         """
@@ -818,19 +819,20 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
         self.assertIn("stock market holiday", res_analysis)
         self.assertIn("Monday, 28 Dec 2026", res_analysis)
 
-    def test_nifty50_universe_no_500_cap_and_price_fields_in_reports(self):
+    def test_sub_500_filter_and_all_price_fields_in_reports(self):
         """
         Verify:
-        1. MAX_STOCK_PRICE limit (<500) is removed and full 50-stock Nifty 50 universe is active.
-        2. High-priced Nifty 50 stocks (e.g. RELIANCE @ 1320.50, TCS @ 3850.00) are eligible.
-        3. Both Morning and Evening reports display Starting Price (Open), Purchased Price,
-           Day High Price, and Day Lowest Price.
+        1. MAX_STOCK_PRICE is 500.0 and broad sub-500 NSE universe is configured.
+        2. Stocks >= Rs. 500 (e.g. RELIANCE @ 1320.50) are excluded; stocks < Rs. 500
+           (e.g. TATASTEEL @ 159.60, BEL @ 426.00) are eligible and selected at >= 90%.
+        3. Morning & Evening reports include Starting Price (Open), Purchased Price,
+           Day High Price, Day Lowest Price, and Closing Price.
         """
-        self.assertIsNone(MAX_STOCK_PRICE)
-        self.assertEqual(len(NIFTY_50_TICKERS), 50)
-        self.assertIn("RELIANCE.NS", NIFTY_50_TICKERS)
-        self.assertIn("TCS.NS", NIFTY_50_TICKERS)
-        self.assertIn("TMPV.NS", NIFTY_50_TICKERS)
+        self.assertEqual(MAX_STOCK_PRICE, 500.0)
+        self.assertGreaterEqual(len(DEFAULT_INDIAN_TICKERS), 80)
+        self.assertIn("TATASTEEL.NS", DEFAULT_INDIAN_TICKERS)
+        self.assertIn("RVNL.NS", DEFAULT_INDIAN_TICKERS)
+        self.assertIn("BEL.NS", DEFAULT_INDIAN_TICKERS)
 
         high_features = {
             'rsi_14': 56.0, 'volume_ratio': 1.5, 'macd': 1.2, 'macd_signal': 0.5,
@@ -847,10 +849,17 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
                     'entry_time': '10:00', 'intraday_gain_pct': 0.65, 'above_vwap': True,
                     'features': high_features
                 }
+            if ticker == 'TATASTEEL.NS':
+                return {
+                    'ticker': 'TATASTEEL.NS', 'starting_price': 159.60, 'buy_price': 159.60,
+                    'day_open': 158.20, 'day_high': 160.40, 'day_low': 157.80,
+                    'entry_time': '10:00', 'intraday_gain_pct': 0.88, 'above_vwap': True,
+                    'features': high_features
+                }
             return {
-                'ticker': 'TCS.NS', 'starting_price': 3850.00, 'buy_price': 3850.00,
-                'day_open': 3835.00, 'day_high': 3860.00, 'day_low': 3828.00,
-                'entry_time': '10:00', 'intraday_gain_pct': 0.39, 'above_vwap': True,
+                'ticker': 'BEL.NS', 'starting_price': 426.00, 'buy_price': 426.00,
+                'day_open': 422.50, 'day_high': 428.00, 'day_low': 421.00,
+                'entry_time': '10:00', 'intraday_gain_pct': 0.83, 'above_vwap': True,
                 'features': high_features
             }
 
@@ -862,22 +871,18 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
                         with patch('ml_model.get_market_context_summary', return_value={'indian_status': 'GREEN', 'indian_avg_pct': 0.5, 'overall_tone': 'BULLISH', 'news_items': []}):
                             with patch('ml_model.fetch_stock_specific_news', return_value=[]):
                                 with patch('ml_model.analyze_and_rank_predictions_with_gemini', side_effect=lambda cands, ctx: cands):
-                                    picks = predictor.predict_top_5_gainers(['RELIANCE.NS', 'TCS.NS'])
+                                    picks = predictor.predict_top_5_gainers(['RELIANCE.NS', 'TATASTEEL.NS', 'BEL.NS'])
 
         self.assertEqual(len(picks), 2)
-        self.assertEqual(picks[0]['ticker'], 'RELIANCE.NS')
-        self.assertEqual(picks[0]['starting_price'], 1320.50)
-        self.assertEqual(picks[0]['day_open'], 1312.00)
-        self.assertEqual(picks[0]['day_high'], 1324.00)
-        self.assertEqual(picks[0]['day_low'], 1309.50)
-        # Adaptive risk levels (~0.8% for Rs 1320.50 => ~Rs 10.56 target/SL)
-        self.assertGreater(picks[0]['target_price'] - 1320.50, 5.0)
-        self.assertGreater(1320.50 - picks[0]['stop_loss'], 5.0)
+        tickers_picked = [p['ticker'] for p in picks]
+        self.assertNotIn('RELIANCE.NS', tickers_picked)
+        self.assertIn('TATASTEEL.NS', tickers_picked)
+        self.assertIn('BEL.NS', tickers_picked)
 
-        morning_md = generate_morning_report_markdown("2026-12-18", picks)
+        morning_md = generate_morning_report_markdown("2026-12-24", picks)
         for expected_txt in [
-            "NIFTY 50", "Starting Price (Open)", "Purchased Price (@ 10:00 IST)",
-            "Day High Price", "Day Lowest Price", "1312.00", "1320.50", "1324.00", "1309.50"
+            "< ₹500", "Starting Price (Open)", "Purchased Price (@ 10:00 IST)",
+            "Day High Price", "Day Lowest Price", "158.20", "159.60", "160.40", "157.80"
         ]:
             self.assertIn(expected_txt, morning_md)
 
@@ -885,35 +890,35 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
             'predictions': picks,
             'outcomes': [
                 {
-                    'ticker': 'RELIANCE.NS', 'starting_price': 1320.50, 'open_price': 1312.00,
-                    'high_price': 1335.00, 'low_price': 1309.50, 'close_price': 1331.00,
-                    'exit_price': 1331.06, 'exit_reason': 'TARGET_MET_TRAILING_STOP (+₹10.56)',
-                    'exit_time': '13:45', 'quantity': 18, 'invested_amount': 23769.0,
-                    'pnl_per_share': 10.56, 'total_pnl': 190.08
+                    'ticker': 'TATASTEEL.NS', 'starting_price': 159.60, 'open_price': 158.20,
+                    'high_price': 162.50, 'low_price': 157.80, 'close_price': 161.90,
+                    'exit_price': 161.50, 'exit_reason': 'TARGET_MET_TRAILING_STOP (+₹1.90)',
+                    'exit_time': '13:45', 'quantity': 156, 'invested_amount': 24897.60,
+                    'pnl_per_share': 1.90, 'total_pnl': 296.40
                 },
                 {
-                    'ticker': 'TCS.NS', 'starting_price': 3850.00, 'open_price': 3835.00,
-                    'high_price': 3890.00, 'low_price': 3828.00, 'close_price': 3880.00,
-                    'exit_price': 3880.80, 'exit_reason': 'TARGET_MET_TRAILING_STOP (+₹30.80)',
-                    'exit_time': '14:15', 'quantity': 6, 'invested_amount': 23100.0,
-                    'pnl_per_share': 30.80, 'total_pnl': 184.80
+                    'ticker': 'BEL.NS', 'starting_price': 426.00, 'open_price': 422.50,
+                    'high_price': 431.00, 'low_price': 421.00, 'close_price': 430.20,
+                    'exit_price': 429.40, 'exit_reason': 'TARGET_MET_TRAILING_STOP (+₹3.40)',
+                    'exit_time': '14:15', 'quantity': 58, 'invested_amount': 24708.00,
+                    'pnl_per_share': 3.40, 'total_pnl': 197.20
                 }
             ],
             'win_rate_pct': 100.0, 'wins_count': 2, 'total_count': 2, 'mae': 0.5
         }
-        evening_md = generate_evening_report_markdown("2026-12-18", evening_summary)
+        evening_md = generate_evening_report_markdown("2026-12-24", evening_summary)
         for expected_txt in [
-            "Nifty 50", "Starting Price (Open)", "Purchased Price (@ 10:00)",
+            "< ₹500", "Starting Price (Open)", "Purchased Price (@ 10:00)",
             "Day High Price", "Day Lowest Price", "Closing Price",
-            "1312.00", "1320.50", "1335.00", "1309.50", "1331.00",
-            "3835.00", "3850.00", "3890.00", "3828.00", "3880.00"
+            "158.20", "159.60", "162.50", "157.80", "161.90",
+            "422.50", "426.00", "431.00", "421.00", "430.20"
         ]:
             self.assertIn(expected_txt, evening_md)
 
     def test_anti_chase_and_red_market_confidence_penalty(self):
         """
         Verify that overextended intraday spikes (+2.1%), overbought RSI (76),
-        wild ATR (4.0%), and a RED Indian market drop confidence well below 95%.
+        wild ATR (4.0%), and a RED Indian market drop confidence below 90%.
         """
         extended_features = {
             'rsi_14': 76.0, 'volume_ratio': 1.6, 'macd': 1.0, 'macd_signal': 0.5,
@@ -923,8 +928,8 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
         }
         predictor = TechStockPredictor()
         with patch('ml_model.fetch_latest_ticker_features', return_value={
-            'ticker': 'RELIANCE.NS', 'starting_price': 1350.0, 'buy_price': 1350.0,
-            'day_open': 1322.0, 'day_high': 1352.0, 'day_low': 1320.0,
+            'ticker': 'TATASTEEL.NS', 'starting_price': 160.0, 'buy_price': 160.0,
+            'day_open': 156.68, 'day_high': 160.5, 'day_low': 156.0,
             'entry_time': '10:00', 'intraday_gain_pct': 2.12, 'above_vwap': True,
             'features': extended_features
         }):
@@ -934,10 +939,10 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
                         with patch('ml_model.get_market_context_summary', return_value={'indian_status': 'RED', 'indian_avg_pct': -0.75, 'overall_tone': 'BEARISH', 'news_items': []}):
                             with patch('ml_model.fetch_stock_specific_news', return_value=[]):
                                 with patch('ml_model.analyze_and_rank_predictions_with_gemini', side_effect=lambda cands, ctx: cands):
-                                    picks = predictor.predict_top_5_gainers(['RELIANCE.NS'])
+                                    picks = predictor.predict_top_5_gainers(['TATASTEEL.NS'])
 
         self.assertEqual(picks, [])
-        self.assertLess(predictor.last_candidates[0]['confidence_score'], 95.0)
+        self.assertLess(predictor.last_candidates[0]['confidence_score'], 90.0)
 
 if __name__ == '__main__':
     unittest.main()

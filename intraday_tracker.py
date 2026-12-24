@@ -49,7 +49,7 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
         print(f"⚠️ No morning predictions found for date {date_str}. Please run morning mode first.")
         return
 
-    print(f"📌 Monitoring {len(predictions)} active Nifty 50 stocks (Allocation: ₹25,000/stock | Adaptive Trailing SL & Initial SL)")
+    print(f"📌 Monitoring {len(predictions)} active stocks (< ₹500 | Allocation: ₹25,000/stock | Adaptive Trailing SL & Initial SL)")
 
     active_positions = {}
     for p in predictions:

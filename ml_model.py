@@ -24,6 +24,7 @@ from config import (
 from data_fetcher import (
     FEATURE_COLUMNS,
     fetch_latest_ticker_features,
+    prefetch_universe_market_data,
     fetch_historical_training_dataset,
     fetch_market_close_actuals,
     evaluate_intraday_trade_1m,
@@ -161,13 +162,18 @@ class TechStockPredictor:
         return ", ".join(reasons) if reasons else "Positive Technical Structure"
 
     def predict_top_5_gainers(self, tickers: List[str]) -> List[Dict[str, Any]]:
-        """Analyze Nifty 50 stock universe (all prices) and predict Top 2 highest-conviction gainers with Gemini AI."""
+        """Analyze Indian stock universe (all stocks < Rs. 500) and predict highest-conviction gainers (>= 90% confidence) with Gemini AI."""
         if not self.model_rf or not self.scaler:
             print("⚠️ No pre-trained model found. Training initial model baseline...")
             self.train_baseline(tickers)
 
         results = []
-        print("🔍 Analyzing technical indicators across Nifty 50 stock universe (All Prices)...")
+        price_desc = f"Price < Rs. {MAX_STOCK_PRICE:g}" if MAX_STOCK_PRICE else "All Prices"
+        print(f"🔍 Analyzing technical indicators across {len(tickers)} Indian NSE stocks ({price_desc})...")
+
+        # Batch prefetch only for large live universes when fetch_latest_ticker_features isn't mocked
+        if len(tickers) > 5 and getattr(fetch_latest_ticker_features, "__name__", "") == "fetch_latest_ticker_features":
+            prefetch_universe_market_data(tickers)
 
         # Cooldown penalty for repeat recent stop-loss whipsaw tickers
         recent_sl_counts: Dict[str, int] = {}
@@ -189,7 +195,7 @@ class TechStockPredictor:
                 continue
             starting_price = round(float(starting_price), 2)
             
-            # Eligible across all Nifty 50 price tiers (MAX_STOCK_PRICE removed)
+            # Enforce stock price strictly < MAX_STOCK_PRICE (Rs. 500)
             if starting_price <= 0 or (MAX_STOCK_PRICE and starting_price >= MAX_STOCK_PRICE):
                 continue
 
@@ -326,10 +332,10 @@ class TechStockPredictor:
         top_picks = analyze_and_rank_predictions_with_gemini(top_candidates, market_context)
         self.last_evaluated_picks = market_context.get("_evaluated_picks") or top_picks or top_candidates[:TOP_N_PREDICTIONS]
 
-        # Enforce that only stocks with confidence > MIN_AI_CONFIDENCE_THRESHOLD (95%) are qualified
-        qualifying = [p for p in top_picks if p.get('confidence_score', 0.0) > MIN_AI_CONFIDENCE_THRESHOLD]
-        if len(qualifying) < TOP_N_PREDICTIONS:
-            print(f"⚠️ [AI Engine]: Only {len(qualifying)}/{TOP_N_PREDICTIONS} stocks met >{MIN_AI_CONFIDENCE_THRESHOLD:.0f}% confidence threshold.")
+        # Enforce >= MIN_AI_CONFIDENCE_THRESHOLD (90%): if ANY stock has >= 90% confidence, buy (up to Top 2)
+        qualifying = [p for p in top_picks if p.get('confidence_score', 0.0) >= MIN_AI_CONFIDENCE_THRESHOLD]
+        if not qualifying:
+            print(f"⚠️ [AI Engine]: 0/{TOP_N_PREDICTIONS} stocks met >={MIN_AI_CONFIDENCE_THRESHOLD:.0f}% confidence threshold.")
             return []
 
         for rank, item in enumerate(qualifying[:TOP_N_PREDICTIONS], start=1):
@@ -369,11 +375,11 @@ class TechStockPredictor:
         if not predictions:
             session_status = get_daily_session_status(date_str)
             if session_status and session_status.get('status') == 'AI_UNCONFIDENT':
-                print(f"🛡️ Daily Session Status for {date_str}: AI was not confident for trading (>95% threshold not met). Capital was 100% preserved.")
+                print(f"🛡️ Daily Session Status for {date_str}: AI was not confident for trading (>={MIN_AI_CONFIDENCE_THRESHOLD:.0f}% threshold not met). Capital was 100% preserved.")
                 return {
                     'status': 'AI_UNCONFIDENT',
                     'date': date_str,
-                    'message': f"AI was not confident for trading on {date_str} (>95% confidence threshold not met). Capital was 100% preserved. No trades executed."
+                    'message': f"AI was not confident for trading on {date_str} (>={MIN_AI_CONFIDENCE_THRESHOLD:.0f}% confidence threshold not met). Capital was 100% preserved. No trades executed."
                 }
             print(f"⚠️ No morning predictions or outcomes recorded for date {date_str} to evaluate.")
             return {'status': 'NO_PREDICTIONS', 'date': date_str}
@@ -458,12 +464,25 @@ class TechStockPredictor:
 
             status = "TARGET_MET" if "TARGET" in trade['exit_reason'] else ("STOP_LOSS" if "STOP_LOSS" in trade['exit_reason'] else ("GAIN" if pnl_per_share > 0 else "FALL"))
 
-            day_open_p = p.get('day_open') or trade.get('open_price') or sim_trade.get('open_price') or entry_price
-            day_high_p = max(float(trade.get('high_price', entry_price)), float(sim_trade.get('high_price', entry_price)))
-            day_low_candidates = [v for v in [float(trade.get('low_price', entry_price)), float(sim_trade.get('low_price', entry_price))] if v > 0]
-            day_low_p = min(day_low_candidates) if day_low_candidates else entry_price
+            def _valid_num(val):
+                try:
+                    f = float(val)
+                    return not (pd.isna(f) or np.isnan(f) or f <= 0)
+                except Exception:
+                    return False
+
+            day_open_p = next((float(v) for v in [p.get('day_open'), trade.get('open_price'), sim_trade.get('open_price')] if _valid_num(v)), float(entry_price))
+            high_vals = [float(v) for v in [entry_price, trade.get('high_price'), sim_trade.get('high_price')] if _valid_num(v)]
+            day_high_p = max(high_vals) if high_vals else float(entry_price)
+            low_vals = [float(v) for v in [trade.get('low_price'), sim_trade.get('low_price')] if _valid_num(v)]
+            day_low_p = min(low_vals) if low_vals else float(entry_price)
             sim_has_market_data = sim_trade and sim_trade.get('exit_reason') not in ('SESSION_PENDING', 'MARKET_NOT_OPEN_YET', '', None)
-            day_close_p = float(sim_trade['close_price']) if (sim_has_market_data and sim_trade.get('close_price')) else float(trade.get('close_price') or exit_price)
+            if sim_has_market_data and _valid_num(sim_trade.get('close_price')):
+                day_close_p = float(sim_trade['close_price'])
+            elif _valid_num(trade.get('close_price')):
+                day_close_p = float(trade['close_price'])
+            else:
+                day_close_p = float(exit_price)
 
             # Sync resolved day_open/day_high/day_low/day_close back onto prediction copy for evening report display
             p['day_open'] = round(float(day_open_p), 2)

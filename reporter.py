@@ -13,8 +13,8 @@ def _get_curr_symbol(ticker: str) -> str:
 def generate_morning_report_markdown(date_str: str, predictions: List[Dict[str, Any]], market_context: Optional[Dict[str, Any]] = None) -> str:
     """Generate detailed Morning Report formatted for Telegram and console."""
     lines = []
-    lines.append(f"🌅 *TOP {len(predictions)} NIFTY 50 STOCKS GAIN PREDICTION* 🚀")
-    lines.append(f"📅 *Date:* {date_str} | *NSE Nifty 50 Intraday Trading Strategy*")
+    lines.append(f"🌅 *TOP {len(predictions)} INDIAN STOCKS (< ₹500) GAIN PREDICTION* 🚀")
+    lines.append(f"📅 *Date:* {date_str} | *NSE Intraday Trading Strategy (< ₹500)*")
     lines.append("───────────────────────────")
     
     # Live Indian Market & Global Cues Status (GREEN / RED)
@@ -35,7 +35,7 @@ def generate_morning_report_markdown(date_str: str, predictions: List[Dict[str, 
         lines.append("🧠 *AI Engine:* Google Gemini + Technical Ensemble Fusion")
         lines.append("───────────────────────────")
 
-    lines.append(f"💼 *Investment Rules:* Assumed ₹25,000 on each Nifty 50 stock (Total: ₹{25000 * len(predictions):,})")
+    lines.append(f"💼 *Investment Rules:* Assumed ₹25,000 on each stock < ₹500 (Total: ₹{25000 * len(predictions):,})")
     lines.append(
         f"🎯 *Exit Strategy:* Pre-10:00 AM Sell on +{PRE_10AM_PROFIT_TARGET_PCT*100:.1f}% | Post-10:00 AM Target +{PROFIT_TARGET_PCT*100:.1f}% "
         f"(Trailing SL locks +{TRAILING_LOCK_PCT*100:.1f}% profit on target hit, then trails +{TRAILING_STEP_PCT*100:.2f}%) / Initial SL -{STOP_LOSS_PCT*100:.1f}%"
@@ -69,7 +69,7 @@ def generate_morning_report_markdown(date_str: str, predictions: List[Dict[str, 
 
         lines.append(f"*{rank}. {ticker}* 📈")
         lines.append(f"  • *Starting Price (Open):* {curr}{day_open:.2f}")
-        lines.append(f"  • *{buy_label}:* {curr}{buy_p:.2f}")
+        lines.append(f"  • *{buy_label}:* {curr}{buy_p:.2f} (< ₹500)")
         lines.append(f"  • *Day High Price:* {curr}{day_high:.2f} | *Day Lowest Price:* {curr}{day_low:.2f}")
         lines.append(f"  • *Shares Quantity:* {qty} shares")
         lines.append(f"  • *Capital Invested:* {curr}{inv_amt:,.2f}")
@@ -101,7 +101,7 @@ def generate_evening_report_markdown(date_str: str, summary: Dict[str, Any]) -> 
 
     lines = []
     lines.append(f"🌆 *EVENING INTRADAY PROFIT & LOSS REPORT* 📊")
-    lines.append(f"📅 *Date:* {date_str} | *NSE Nifty 50 Intraday Performance*")
+    lines.append(f"📅 *Date:* {date_str} | *NSE Intraday Performance (< ₹500 Stocks)*")
     lines.append("───────────────────────────")
     lines.append(f"🎯 *SHARE-BY-SHARE PROFIT & LOSS BREAKDOWN:*")
     lines.append("")

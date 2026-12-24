@@ -33,7 +33,7 @@ def run_job(mode: str):
 def start_scheduler():
     """Daily scheduler loop monitoring market hours in IST."""
     ist = ZoneInfo("Asia/Kolkata")
-    print("⏰ Indian Stock Trading AI Scheduler Started (Nifty 50 Universe)...")
+    print("⏰ Indian Stock Trading AI Scheduler Started (< ₹500 Universe)...")
     print("  • Scheduled Morning Prediction Run: 09:15 AM IST (Gemini AI + Global Cues)")
     print("  • Intraday 1-Minute Live Monitoring: 09:15 AM - 03:30 PM IST")
     print("  • Scheduled Evening Report & Retraining Run: 04:30 PM IST")
@@ -70,7 +70,7 @@ def start_scheduler():
         if is_market_day():
             # Morning trigger around 09:15 AM IST
             if now.hour == 9 and now.minute >= 15 and not morning_executed_today:
-                print("🌅 Market Open Time Reached (09:15 AM IST)! Running Morning Analysis (Nifty 50 stocks)...")
+                print("🌅 Market Open Time Reached (09:15 AM IST)! Running Morning Analysis (< ₹500 stocks)...")
                 run_job("morning")
                 morning_executed_today = True
 

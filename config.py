@@ -17,7 +17,7 @@ SUPABASE_URL = os.getenv("SUPABASE_URL", "")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
 SUPABASE_BUCKET = os.getenv("SUPABASE_BUCKET", "ml-models")
 
-# Default Universe: Complete Nifty 50 Index Constituents (NSE) - All Price Ranges
+# Default Universe: Broad Liquid NSE Stocks (covering all verified stocks < Rs. 500 + Nifty 50)
 NIFTY_50_TICKERS = [
     "ADANIENT.NS",    # Adani Enterprises
     "ADANIPORTS.NS",  # Adani Ports & SEZ
@@ -71,7 +71,27 @@ NIFTY_50_TICKERS = [
     "WIPRO.NS",       # Wipro
 ]
 
-DEFAULT_INDIAN_TICKERS = NIFTY_50_TICKERS
+# Comprehensive Liquid NSE Sub-Rs. 500 Universe (PSUs, Banks, Metals, Energy, Infra, Midcaps)
+SUB_500_NSE_TICKERS = [
+    "ASHOKLEY.NS", "BANDHANBNK.NS", "BANKBARODA.NS", "BEL.NS", "BHEL.NS",
+    "BIOCON.NS", "BPCL.NS", "BSOFT.NS", "CANBK.NS", "CASTROLIND.NS",
+    "CENTRALBK.NS", "CESC.NS", "COALINDIA.NS", "CONCOR.NS", "CROMPTON.NS",
+    "DABUR.NS", "DELHIVERY.NS", "DEVYANI.NS", "ENGINERSIN.NS", "ETERNAL.NS",
+    "EXIDEIND.NS", "FEDERALBNK.NS", "GAIL.NS", "GMRAIRPORT.NS", "HFCL.NS",
+    "HINDCOPPER.NS", "HINDPETRO.NS", "HUDCO.NS", "IDBI.NS", "IDEA.NS",
+    "IDFCFIRSTB.NS", "IEX.NS", "IGL.NS", "INDUSTOWER.NS", "IOB.NS",
+    "IOC.NS", "IRB.NS", "IRCON.NS", "IREDA.NS", "IRFC.NS",
+    "ITC.NS", "JIOFIN.NS", "JUBLFOOD.NS", "LTF.NS", "MAHABANK.NS",
+    "MANAPPURAM.NS", "MIDHANI.NS", "MOTHERSON.NS", "MRPL.NS", "NATIONALUM.NS",
+    "NBCC.NS", "NCC.NS", "NHPC.NS", "NMDC.NS", "NTPC.NS",
+    "NYKAA.NS", "OIL.NS", "ONGC.NS", "PETRONET.NS", "PFC.NS",
+    "PNB.NS", "POWERGRID.NS", "RBLBANK.NS", "RECLTD.NS", "RPOWER.NS",
+    "RVNL.NS", "SAIL.NS", "SJVN.NS", "SUZLON.NS", "SWIGGY.NS",
+    "TATAPOWER.NS", "TATASTEEL.NS", "TMPV.NS", "TRIDENT.NS", "UCOBANK.NS",
+    "UNIONBANK.NS", "VEDL.NS", "WIPRO.NS", "YESBANK.NS", "ZEEL.NS",
+]
+
+DEFAULT_INDIAN_TICKERS = list(dict.fromkeys(SUB_500_NSE_TICKERS + NIFTY_50_TICKERS))
 
 # Alias for backward compatibility across modules
 DEFAULT_TECH_TICKERS = DEFAULT_INDIAN_TICKERS
@@ -83,7 +103,7 @@ MODEL_PATH = "stock_model.pkl"
 SCALER_PATH = "scaler.pkl"
 
 # Prediction and Trade Parameters (User Strategy Rules)
-MAX_STOCK_PRICE = None          # No upper price limit; all Nifty 50 stocks are eligible
+MAX_STOCK_PRICE = 500.0         # Maximum stock price (strictly < Rs. 500)
 INVESTMENT_PER_STOCK = 25000.0  # Assumed investment per stock (Rs. 25,000)
 PROFIT_TARGET_INR = 1.0         # Floor target (+Rs. 1)
 PRE_10AM_PROFIT_TARGET_INR = 10.0 # Floor pre-10:00 AM target (+Rs. 10)
@@ -91,7 +111,7 @@ STOP_LOSS_INR = 1.0             # Floor initial stop loss (-Rs. 1)
 TRAILING_SL_PUSH_INR = 1.0      # Floor trailing SL push (+Rs. 1)
 TRAILING_SL_STEP_INR = 1.0      # Floor trailing SL step (+Rs. 1)
 
-# Adaptive percentage risk levels across all Nifty 50 price tiers (Rs. 50 - Rs. 15,000+)
+# Adaptive percentage risk levels for < Rs. 500 stocks
 PROFIT_TARGET_PCT = 0.008       # +0.8% target above buy price (min Rs. 1.00)
 STOP_LOSS_PCT = 0.008           # -0.8% stop loss below buy price (min Rs. 1.00)
 TRAILING_LOCK_PCT = 0.004       # Immediately lock +0.4% positive profit when target hits
@@ -101,8 +121,8 @@ PRE_10AM_PROFIT_TARGET_PCT = 0.025  # +2.5% early exit target before 10:00 AM (m
 DEFAULT_GAIN_TARGET_PCT = 1.5   # Minimum expected target gain % for model scoring
 DEFAULT_STOP_LOSS_PCT = 0.8     # Fallback risk stop loss %
 LOOKBACK_DAYS = 60              # Days of historical market data for indicator computation
-TOP_N_PREDICTIONS = 2           # Number of top stocks to recommend daily (Top 2 highest accuracy)
-MIN_AI_CONFIDENCE_THRESHOLD = 95.0  # Minimum AI confidence required (>95%) to recommend trades
+TOP_N_PREDICTIONS = 2           # Number of top stocks to recommend daily (up to Top 2 picks)
+MIN_AI_CONFIDENCE_THRESHOLD = 90.0  # Minimum AI confidence required (>=90%) to buy/recommend trades
 
 
 def compute_trade_risk_levels(buy_price: float) -> dict:

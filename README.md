@@ -9,10 +9,10 @@ Hosted on **Supabase (PostgreSQL Database & Storage)** and scheduled via **GitHu
 ## 🌟 Key Features
 
 1. **🌅 Morning Market Analysis with Google Gemini AI**:
-   - Downloads real-time & intraday indicators for all **Nifty 50 stocks** (no price limit — e.g., `RELIANCE.NS`, `TCS.NS`, `HDFCBANK.NS`, `INFY.NS`, `TATASTEEL.NS`, `BEL.NS`, etc.).
+   - Downloads real-time & intraday indicators for all **80+ liquid NSE stocks priced under ₹500** (`TATASTEEL.NS`, `WIPRO.NS`, `NTPC.NS`, `BEL.NS`, `ONGC.NS`, `BPCL.NS`, `ETERNAL.NS`, `JIOFIN.NS`, `PNB.NS`, etc.).
    - Gathers **Global & Indian Market Cues**: Live Indian indices (`Nifty 50`, `BSE Sensex`), US market close (`S&P 500`, `Nasdaq`, `Dow Jones`), and Asian markets (`Singapore Straits Times`, `Nikkei 225`).
    - Scrapes live financial news from **Moneycontrol** & **Times of India** pre-market feeds.
-   - Leverages **Google Gemini 2.5 Flash AI** to combine macroeconomic cues, domestic news catalysts, anti-chase momentum, and technical indicators to pick the **Top 2 highest confidence Nifty 50 stocks**.
+   - Leverages **Google Gemini 2.5 Flash AI** to combine macroeconomic cues, domestic news catalysts, anti-chase momentum, and technical indicators to buy up to **Top 2 highest-confidence stocks `< ₹500` meeting `>= 90%` AI confidence**.
    - Reports **Starting Price (Open)**, **Purchased Price**, **Day High Price**, **Day Lowest Price**, target prices (`+0.8%` / pre-10am `+2.5%`), stop losses (`-0.8%`), and capital allocations (`₹25,000` per stock).
    - **Adaptive Trailing Stop Loss Strategy**: Upon hitting target (`+0.8%`), stop loss immediately locks `+0.4%` positive profit and trails `+0.2%` upward on every further `+0.2%` rally.
 

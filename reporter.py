@@ -3,7 +3,7 @@ from typing import List, Dict, Any, Optional
 from config import (
     PROFIT_TARGET_INR, STOP_LOSS_INR, TRAILING_SL_PUSH_INR, TRAILING_SL_STEP_INR,
     PROFIT_TARGET_PCT, STOP_LOSS_PCT, TRAILING_LOCK_PCT, TRAILING_STEP_PCT,
-    PRE_10AM_PROFIT_TARGET_PCT
+    PRE_10AM_PROFIT_TARGET_PCT, PRE_10AM_DISASTER_STOP_PCT, estimate_trade_charges
 )
 
 def _get_curr_symbol(ticker: str) -> str:
@@ -37,8 +37,9 @@ def generate_morning_report_markdown(date_str: str, predictions: List[Dict[str, 
 
     lines.append(f"💼 *Investment Rules:* Assumed ₹25,000 on each stock < ₹500 (Total: ₹{25000 * len(predictions):,})")
     lines.append(
-        f"🎯 *Exit Strategy:* Pre-10:00 AM Sell on +{PRE_10AM_PROFIT_TARGET_PCT*100:.1f}% | Post-10:00 AM Target +{PROFIT_TARGET_PCT*100:.1f}% "
-        f"(Trailing SL locks +{TRAILING_LOCK_PCT*100:.1f}% profit on target hit, then trails +{TRAILING_STEP_PCT*100:.2f}%) / Initial SL -{STOP_LOSS_PCT*100:.1f}%"
+        f"🎯 *Exit Strategy:* Pre-10:00 AM Sell on +{PRE_10AM_PROFIT_TARGET_PCT*100:.1f}% (Disaster SL -{PRE_10AM_DISASTER_STOP_PCT*100:.1f}%) | "
+        f"Post-10:00 AM ATR-Adaptive Target ~+{PROFIT_TARGET_PCT*100:.1f}% "
+        f"(Trailing SL locks ~+{TRAILING_LOCK_PCT*100:.1f}% profit on target hit, then trails ~+{TRAILING_STEP_PCT*100:.1f}%) / Initial SL ~-{STOP_LOSS_PCT*100:.1f}%"
     )
     lines.append("───────────────────────────")
     lines.append("")
@@ -108,6 +109,7 @@ def generate_evening_report_markdown(date_str: str, summary: Dict[str, Any]) -> 
 
     total_invested_portfolio = 0.0
     total_pnl_portfolio = 0.0
+    total_charges_portfolio = 0.0
     targets_met_count = 0
     stop_loss_count = 0
     market_close_count = 0
@@ -144,10 +146,13 @@ def generate_evening_report_markdown(date_str: str, summary: Dict[str, Any]) -> 
                 pnl_share = round(exit_p - buy_p, 2)
 
             stock_pnl = round(qty * pnl_share, 2)
+            charges = float(actual.get('charges') or estimate_trade_charges(buy_p, exit_p, qty))
+            net_stock_pnl = round(stock_pnl - charges, 2)
             pnl_pct = round((stock_pnl / inv_amt) * 100, 2) if inv_amt > 0 else 0.0
 
             total_invested_portfolio += inv_amt
             total_pnl_portfolio += stock_pnl
+            total_charges_portfolio += charges
 
             if "EARLY_TARGET" in exit_reason:
                 status_badge = f"🚀 *PRE-10AM EARLY TARGET HIT (+₹{pnl_share:.2f})*"
@@ -182,7 +187,7 @@ def generate_evening_report_markdown(date_str: str, summary: Dict[str, Any]) -> 
             lines.append(f"  • *Exit Reason:* _{clean_reason}_")
 
             lines.append(f"  • *P&L per Share:* {curr}{pnl_share:+.2f}")
-            lines.append(f"  • *Stock Net P&L:* {pnl_emoji} *{curr}{stock_pnl:+,.2f}* ({pnl_pct:+.2f}%)")
+            lines.append(f"  • *Stock Gross P&L:* {pnl_emoji} *{curr}{stock_pnl:+,.2f}* ({pnl_pct:+.2f}%) | *Est. Charges:* -{curr}{charges:.2f} ➔ *Net:* *{curr}{net_stock_pnl:+,.2f}*")
             lines.append("")
         else:
             day_open = float(p.get('day_open') or buy_p)
@@ -193,19 +198,21 @@ def generate_evening_report_markdown(date_str: str, summary: Dict[str, Any]) -> 
             lines.append(f"  • *Day High Price:* {curr}{day_high:.2f} | *Day Lowest Price:* {curr}{day_low:.2f}")
             lines.append("")
 
-    overall_pnl_pct = (total_pnl_portfolio / total_invested_portfolio * 100) if total_invested_portfolio > 0 else 0.0
-    overall_emoji = "🎉 🟢" if total_pnl_portfolio >= 0 else "⚠️ 🔴"
+    total_net_portfolio = round(total_pnl_portfolio - total_charges_portfolio, 2)
+    overall_pnl_pct = (total_net_portfolio / total_invested_portfolio * 100) if total_invested_portfolio > 0 else 0.0
+    overall_emoji = "🎉 🟢" if total_net_portfolio >= 0 else "⚠️ 🔴"
 
     lines.append("───────────────────────────")
     lines.append(f"📊 *OVERALL PORTFOLIO SUMMARY:*")
     lines.append(f"  • *Total Amount Invested:* {curr}{total_invested_portfolio:,.2f}")
-    lines.append(f"  • *Overall Net Profit/Loss:* {overall_emoji} *{curr}{total_pnl_portfolio:+,.2f}*")
-    lines.append(f"  • *Overall Return:* *{overall_pnl_pct:+.2f}%*")
+    lines.append(f"  • *Gross P&L:* {curr}{total_pnl_portfolio:+,.2f} | *Est. Brokerage/STT/Slippage:* -{curr}{total_charges_portfolio:,.2f}")
+    lines.append(f"  • *Overall Net Profit/Loss (After Charges):* {overall_emoji} *{curr}{total_net_portfolio:+,.2f}*")
+    lines.append(f"  • *Overall Net Return:* *{overall_pnl_pct:+.2f}%*")
     lines.append(f"  • *Execution Summary:* 🎯 {targets_met_count} Target Met | 🔴 {stop_loss_count} Stop-Loss Hit | 🕒 {market_close_count} Closed at EOD")
     lines.append("")
     lines.append(f"🧠 *AI LEARNING & RETRAINING STATUS:*")
     lines.append(f"  • *Outcome Database:* 1-Minute Ticks Recorded in SQLite")
-    lines.append(f"  • *Continuous Retraining:* Updated on today's trades (MAE: {mae:.4f})")
+    lines.append(f"  • *Continuous Retraining:* Updated on today's trades (Out-of-Sample MAE: {mae:.4f})")
     lines.append(f"  • *Status:* Ready for Next Trading Session 🚀")
 
     return "\n".join(lines)

@@ -24,9 +24,9 @@ def parse_args():
     parser = argparse.ArgumentParser(description=f"Top {TOP_N_PREDICTIONS} Indian Stocks (< ₹500) Gain Predictor & Intraday 1m Tracker System")
     parser.add_argument(
         "--mode",
-        choices=["morning", "evening", "monitor", "analysis", "gemini-analysis", "train-initial", "test-telegram", "get-chats", "full-cycle", "full_cycle", "full_pipeline", "telegram-bot", "news"],
+        choices=["morning", "evening", "monitor", "analysis", "gemini-analysis", "backtest", "train-initial", "test-telegram", "get-chats", "full-cycle", "full_cycle", "full_pipeline", "telegram-bot", "news"],
         default="morning",
-        help="Operation mode: 'morning', 'evening', 'monitor', 'analysis', 'gemini-analysis', 'telegram-bot', 'news', 'train-initial', 'test-telegram', 'get-chats', or 'full-cycle' ('full_pipeline')"
+        help="Operation mode: 'morning', 'evening', 'monitor', 'analysis', 'gemini-analysis', 'backtest', 'telegram-bot', 'news', 'train-initial', 'test-telegram', 'get-chats', or 'full-cycle' ('full_pipeline')"
     )
     parser.add_argument(
         "--date",
@@ -43,6 +43,12 @@ def parse_args():
         "--force",
         action="store_true",
         help="Force re-running predictions even if existing predictions already exist for today"
+    )
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=45,
+        help="Number of out-of-sample trading days for --mode backtest (default: 45)"
     )
     return parser.parse_args()
 
@@ -260,6 +266,14 @@ def main():
         run_morning_mode(date_str, send_telegram=args.send_telegram, force=args.force)
     elif args.mode in ["analysis", "gemini-analysis"]:
         run_analysis_mode(date_str, send_telegram=True)
+    elif args.mode == "backtest":
+        from backtester import run_walk_forward_backtest, format_backtest_report_markdown
+        print(f"🧪 Running zero-lookahead walk-forward backtest ({args.days} sessions)...")
+        stats = run_walk_forward_backtest(lookback_days=args.days)
+        report = format_backtest_report_markdown(stats)
+        print("\n" + report + "\n")
+        if args.send_telegram:
+            send_telegram_message(report)
     elif args.mode == "evening":
         run_evening_mode(date_str, send_telegram=True)
     elif args.mode == "monitor":

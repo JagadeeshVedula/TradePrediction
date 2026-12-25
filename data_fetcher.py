@@ -10,7 +10,10 @@ from config import (
     STOP_LOSS_INR,
     PRE_10AM_PROFIT_TARGET_INR,
     TRAILING_SL_PUSH_INR,
-    TRAILING_SL_STEP_INR
+    TRAILING_SL_STEP_INR,
+    PROFIT_TARGET_PCT,
+    STOP_LOSS_PCT,
+    PRE_10AM_DISASTER_STOP_PCT,
 )
 
 def compute_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
@@ -53,9 +56,10 @@ def compute_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
     tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
     df['atr_pct'] = (tr.rolling(14).mean() / close) * 100
 
-    # 5. Volume indicators
+    # 5. Volume & liquidity indicators (20-day avg traded turnover in Rs. Crores)
     vol_sma20 = volume.rolling(window=20).mean()
     df['volume_ratio'] = volume / (vol_sma20 + 1e-9)
+    df['avg_turnover_cr'] = (close * volume).rolling(window=20).mean() / 1e7
 
     # 6. Price Momentum
     df['momentum_1d'] = close.pct_change(1) * 100
@@ -64,10 +68,27 @@ def compute_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df['gap_pct'] = (open_p - close.shift(1)) / (close.shift(1) + 1e-9) * 100
     df['intraday_range'] = (high - low) / (low + 1e-9) * 100
 
-    # Target variable for ML model training: Next day's gain percentage
-    # (Next_Close - Next_Open) / Next_Open * 100
-    df['target_daily_gain'] = ((close.shift(-1) - open_p.shift(-1)) / (open_p.shift(-1) + 1e-9)) * 100
-    df['target_max_gain'] = ((high.shift(-1) - open_p.shift(-1)) / (open_p.shift(-1) + 1e-9)) * 100
+    # Target variables for ML model training:
+    # Align training label with intraday target-before-stop strategy (not just Open->Close)
+    next_open = open_p.shift(-1)
+    next_high_pct = ((high.shift(-1) - next_open) / (next_open + 1e-9)) * 100
+    next_low_pct = ((low.shift(-1) - next_open) / (next_open + 1e-9)) * 100
+    df['target_daily_gain'] = ((close.shift(-1) - next_open) / (next_open + 1e-9)) * 100
+    df['target_max_gain'] = next_high_pct
+
+    sl_pct = -(STOP_LOSS_PCT * 100.0)
+    tgt_pct = PROFIT_TARGET_PCT * 100.0
+    # Clean win (1.0) if target hit without initial SL breach; risk-adjusted gain otherwise
+    df['target_clean_win'] = np.where((next_high_pct >= tgt_pct) & (next_low_pct > sl_pct), 1.0, 0.0)
+    df['target_risk_adj_gain'] = np.where(
+        (next_low_pct <= sl_pct) & (next_high_pct < tgt_pct),
+        sl_pct,
+        np.where(
+            (next_low_pct <= sl_pct) & (next_high_pct >= tgt_pct),
+            0.5 * tgt_pct + 0.5 * sl_pct,
+            np.clip(next_high_pct, sl_pct, 3.5)
+        )
+    )
 
     return df
 
@@ -335,6 +356,7 @@ def fetch_latest_ticker_features(ticker: str, lookback_days: int = 120) -> Optio
 
         latest_row = df_clean.iloc[-1]
         features = {col: _to_scalar(latest_row[col]) for col in FEATURE_COLUMNS}
+        avg_turnover_cr = round(_to_scalar(latest_row['avg_turnover_cr']), 2) if 'avg_turnover_cr' in latest_row else None
 
         if is_trading_hours:
             entry_time = now_ist.strftime('%H:%M')
@@ -353,6 +375,7 @@ def fetch_latest_ticker_features(ticker: str, lookback_days: int = 120) -> Optio
             'entry_time': entry_time,
             'intraday_gain_pct': intraday_gain_pct,
             'above_vwap': above_vwap,
+            'avg_turnover_cr': avg_turnover_cr,
             'features': features,
             'date': str(latest_row.name.strftime('%Y-%m-%d')) if hasattr(latest_row.name, 'strftime') else today_str
         }
@@ -374,12 +397,13 @@ def fetch_historical_training_dataset(tickers: list, period: str = "2y") -> Tupl
                 continue
             
             df_ind = compute_technical_indicators(df)
-            # Drop rows where feature columns or target daily gain is NaN
-            df_clean = df_ind.dropna(subset=FEATURE_COLUMNS + ['target_daily_gain'])
-            
+            target_col = 'target_risk_adj_gain' if 'target_risk_adj_gain' in df_ind.columns else 'target_daily_gain'
+            # Drop rows where feature columns or target column is NaN
+            df_clean = df_ind.dropna(subset=FEATURE_COLUMNS + [target_col])
+
             if not df_clean.empty:
                 X_part = df_clean[FEATURE_COLUMNS]
-                y_part = df_clean['target_daily_gain']
+                y_part = df_clean[target_col]
                 all_features.append(X_part)
                 all_targets.append(y_part)
         except Exception as e:
@@ -461,6 +485,24 @@ def fetch_intraday_1m_data(ticker: str) -> pd.DataFrame:
         print(f"Error fetching 1m intraday data for {ticker}: {e}")
         return pd.DataFrame()
 
+def compute_trailing_sl_level(
+    high_seen: float,
+    target_price: float,
+    initial_stop_loss: float,
+    trailing_sl_push: float,
+    trailing_sl_step: float
+) -> Tuple[float, int, float]:
+    """
+    Unified Trailing Stop Loss calculator shared by live tracker and 1-minute evaluator.
+    Returns (new_sl, trailing_steps, next_expected_price).
+    """
+    points_above_target = max(0.0, high_seen - target_price)
+    trailing_steps = int(points_above_target / trailing_sl_step) if trailing_sl_step > 0 else 0
+    new_sl = round(initial_stop_loss + trailing_sl_push + trailing_steps * trailing_sl_step, 2)
+    next_expected = round(target_price + (trailing_steps + 1) * trailing_sl_step, 2)
+    return new_sl, trailing_steps, next_expected
+
+
 def evaluate_intraday_trade_1m(
     ticker: str,
     entry_price: float,
@@ -470,18 +512,18 @@ def evaluate_intraday_trade_1m(
     pre_10am_target_rupees: float = PRE_10AM_PROFIT_TARGET_INR,
     trailing_sl_push: float = TRAILING_SL_PUSH_INR,
     trailing_sl_step: float = TRAILING_SL_STEP_INR,
-    entry_time: Optional[str] = None
+    entry_time: Optional[str] = None,
+    pre_10am_disaster_sl_rupees: Optional[float] = None
 ) -> Dict[str, Any]:
     """
-    Evaluate intraday price action minute-by-minute against updated strategy rules:
-    - Before 10:00 AM IST: Only sell if stock rises by +10 Rupees (EARLY_TARGET_MET).
+    Evaluate intraday price action minute-by-minute against hardened strategy rules:
+    - Before 10:00 AM IST:
+      * Early exit if price reaches pre_10am_target_rupees (EARLY_TARGET_MET).
+      * Catastrophic opening-crash protection via pre-10am disaster stop loss (-1.5% / >=1.5x SL).
     - After 10:00 AM IST:
-      * When stock reaches target/expected amount (+₹1, e.g. 88 -> 89):
-        Stop loss is pushed by +1 (from 87 -> 88) and expected steps to 90.
-      * For every +₹1 increase in stock price (e.g. 90, 91):
-        Stop loss increases by +1 (e.g. 89, 90) and expected steps by +1 (91, 92).
-      * If price hits trailing stop loss: Exits to lock in trailed level/profit.
-      * If stock does not reach target: Initial stop loss (-₹1, e.g. 87) triggers.
+      * When stock reaches target/expected amount: SL pushes forward & steps monotonically with highs.
+      * Gap-down stop fills use min(bar_open, current_stop_loss) for realistic slippage.
+      * If stock does not reach target: Initial stop loss triggers.
     Returns exact exit price, exit timestamp, exit reason, and per-share P&L.
     """
     ticker = normalize_ticker(ticker)
@@ -489,6 +531,12 @@ def evaluate_intraday_trade_1m(
     target_price = round(entry_price + target_rupees, 2)
     early_target_price = round(entry_price + pre_10am_target_rupees, 2)
     initial_stop_loss = round(entry_price - stop_loss_rupees, 2)
+    disaster_sl_rs = (
+        float(pre_10am_disaster_sl_rupees)
+        if pre_10am_disaster_sl_rupees is not None
+        else round(max(stop_loss_rupees * 1.5, entry_price * PRE_10AM_DISASTER_STOP_PCT), 2)
+    )
+    pre10am_disaster_sl = round(entry_price - disaster_sl_rs, 2)
     current_stop_loss = initial_stop_loss
     target_hit = False
 
@@ -603,6 +651,7 @@ def evaluate_intraday_trade_1m(
     low_seen = entry_price
 
     for idx, row in matching_bars.iterrows():
+        bar_open = _to_scalar(row['Open']) if 'Open' in row else _to_scalar(row['Close'])
         bar_high = _to_scalar(row['High'])
         bar_low = _to_scalar(row['Low'])
         bar_close = _to_scalar(row['Close'])
@@ -632,52 +681,58 @@ def evaluate_intraday_trade_1m(
             if bar_high >= target_price:
                 target_hit = True
 
-            # Before 10:00 AM IST: ONLY exit if price reaches +₹10 gain
+            # Before 10:00 AM IST: Exit early if pre-10am target reached
             if bar_high >= early_target_price:
                 exit_price = early_target_price
                 exit_reason = f"EARLY_TARGET_MET (+₹{pre_10am_target_rupees:g})"
                 exit_time = time_str
                 break
+
+            # Pre-10:00 AM catastrophic crash protection
+            if bar_low <= pre10am_disaster_sl or bar_close <= pre10am_disaster_sl:
+                exit_price = round(bar_open, 2) if bar_open < pre10am_disaster_sl else pre10am_disaster_sl
+                pnl_d = round(exit_price - entry_price, 2)
+                exit_reason = f"STOP_LOSS_HIT_PRE10AM (-₹{abs(pnl_d):g})"
+                exit_time = time_str
+                break
         else:
             # After 10:00 AM IST: Trailing Stop Loss Strategy
-            # 1. Check if Target/Expected amount reached (e.g. 89 for 88 entry)
+            sl_at_bar_start = current_stop_loss
             first_target_hit = False
             if bar_high >= target_price or target_hit:
                 if not target_hit:
                     target_hit = True
                     first_target_hit = True
 
-                # Target reached: stop loss is pushed by +1 (from 87 -> 88), next expected steps to 90
-                # and after that for every +1 increase, stop loss and expected increase by 1 (e.g. 90 -> SL 89, Exp 91)
-                points_above_target = max(0.0, high_seen - target_price)
-                trailing_steps = int(points_above_target / trailing_sl_step) if trailing_sl_step > 0 else 0
-                new_sl = round(initial_stop_loss + trailing_sl_push + trailing_steps * trailing_sl_step, 2)
+                new_sl, _, _ = compute_trailing_sl_level(
+                    high_seen, target_price, initial_stop_loss, trailing_sl_push, trailing_sl_step
+                )
                 current_stop_loss = max(current_stop_loss, new_sl)
+
+            # Gap-down fill applies when bar opens strictly below active stop loss at bar start
+            fill_price = round(bar_open, 2) if bar_open < sl_at_bar_start else current_stop_loss
 
             # 2. Check Stop Loss Hit
             if target_hit:
-                # In trailing stop loss mode:
-                # On the bar where target is first reached, check bar_close
-                # (since bar_low may have occurred prior to reaching target within that minute)
                 if first_target_hit:
                     if bar_close <= current_stop_loss:
-                        exit_price = current_stop_loss
+                        exit_price = fill_price
                         pnl_s = round(exit_price - entry_price, 2)
-                        exit_reason = f"TARGET_MET_TRAILING_STOP (+₹{pnl_s:g})"
+                        exit_reason = f"TARGET_MET_TRAILING_STOP (+₹{pnl_s:g})" if pnl_s >= 0 else f"TARGET_MET_TRAILING_STOP (-₹{abs(pnl_s):g})"
                         exit_time = time_str
                         break
                 else:
                     if bar_low <= current_stop_loss or bar_close <= current_stop_loss:
-                        exit_price = current_stop_loss
+                        exit_price = fill_price
                         pnl_s = round(exit_price - entry_price, 2)
-                        exit_reason = f"TARGET_MET_TRAILING_STOP (+₹{pnl_s:g})"
+                        exit_reason = f"TARGET_MET_TRAILING_STOP (+₹{pnl_s:g})" if pnl_s >= 0 else f"TARGET_MET_TRAILING_STOP (-₹{abs(pnl_s):g})"
                         exit_time = time_str
                         break
             else:
-                # In initial stop loss mode (before target hit)
                 if bar_low <= current_stop_loss or bar_close <= current_stop_loss:
-                    exit_price = current_stop_loss
-                    exit_reason = f"STOP_LOSS_HIT (-₹{stop_loss_rupees:g})"
+                    exit_price = fill_price
+                    pnl_s = round(exit_price - entry_price, 2)
+                    exit_reason = f"STOP_LOSS_HIT (-₹{abs(pnl_s):g})"
                     exit_time = time_str
                     break
 

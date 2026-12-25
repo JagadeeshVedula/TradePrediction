@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Operation Mode (morning / monitor / evening / full-cycle / train-initial / test-telegram)'
+        description: 'Operation Mode (morning / monitor / evening / full-cycle / backtest / train-initial / test-telegram)'
         required: true
         default: 'morning'
         type: choice
@@ -15,6 +15,7 @@ on:
           - monitor
           - evening
           - full-cycle
+          - backtest
           - train-initial
           - test-telegram
   repository_dispatch:

@@ -17,7 +17,8 @@ from config import (
 from database import get_predictions_by_date, save_outcomes, get_outcomes_by_date
 from data_fetcher import (
     fetch_intraday_1m_data, normalize_ticker, _to_scalar,
-    evaluate_intraday_trade_1m, extract_entry_time_from_prediction
+    evaluate_intraday_trade_1m, extract_entry_time_from_prediction,
+    compute_trailing_sl_level
 )
 from telegram_bot import send_telegram_message
 from market_calendar import is_market_holiday, format_market_holiday_message
@@ -59,7 +60,7 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
         qty = p.get('quantity') or max(1, int(INVESTMENT_PER_STOCK / entry_price))
         inv_amt = p.get('invested_amount') or round(qty * entry_price, 2)
 
-        risk_levels = compute_trade_risk_levels(entry_price)
+        risk_levels = compute_trade_risk_levels(entry_price, atr_pct=p.get('atr_pct'))
         target_p = float(p.get('target_price') or round(entry_price + risk_levels['target_rupees'], 2))
         stop_l = float(p.get('stop_loss') or round(entry_price - risk_levels['stop_loss_rupees'], 2))
         sl_dist = max(0.5, round(entry_price - stop_l, 2))
@@ -80,6 +81,7 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
             'trailing_sl_push': risk_levels['trailing_sl_push'],
             'trailing_sl_step': risk_levels['trailing_sl_step'],
             'pre_10am_target_rupees': risk_levels['pre_10am_target_rupees'],
+            'pre_10am_disaster_sl_rupees': risk_levels['pre_10am_disaster_sl_rupees'],
             'target_hit': False,
             'quantity': qty,
             'invested_amount': inv_amt,
@@ -164,6 +166,7 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
 
             last_row = today_bars.iloc[-1]
             curr_price = round(_to_scalar(last_row['Close']), 2)
+            bar_open = round(_to_scalar(last_row['Open']) if 'Open' in last_row else curr_price, 2)
             bar_high = round(_to_scalar(last_row['High']), 2)
             bar_low = round(_to_scalar(last_row['Low']), 2)
 
@@ -177,25 +180,19 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
             step_rs = pos['trailing_sl_step']
             push_rs = pos['trailing_sl_push']
             pre10_rs = pos['pre_10am_target_rupees']
+            disaster_rs = pos['pre_10am_disaster_sl_rupees']
             sl_rs = pos['stop_loss_rupees']
 
-            if pos['high_price'] >= pos['target_price']:
-                pos['target_hit'] = True
-                points_above_target = max(0.0, pos['high_price'] - pos['target_price'])
-                trailing_steps = int(points_above_target / step_rs) if step_rs > 0 else 0
-                new_stop_loss = round(pos['initial_stop_loss'] + push_rs + trailing_steps * step_rs, 2)
-                pos['stop_loss_price'] = max(pos['stop_loss_price'], new_stop_loss)
-
-            next_expected = round(max(pos['target_price'], pos['high_price'] + step_rs if pos['target_hit'] else pos['target_price']), 2)
-            target_status = f"🎯 TRAILING (Next Expected ₹{next_expected:.2f})" if pos['target_hit'] else f"Expected ₹{pos['target_price']:.2f}"
-            print(f"  • {ticker}: Start ₹{pos['day_open']:.2f} | Buy ₹{pos['entry_price']:.2f} | Current ₹{curr_price:.2f} (Day H ₹{pos['day_high']:.2f} / Day L ₹{pos['day_low']:.2f}) | SL ₹{pos['stop_loss_price']:.2f} | {target_status}")
-
             early_target_price = round(pos['entry_price'] + pre10_rs, 2)
+            pre10am_disaster_sl = round(pos['entry_price'] - disaster_rs, 2)
 
             if is_before_10am:
                 # Track if target was reached before 10 AM so trailing SL is primed for 10 AM
-                if bar_high >= pos['target_price']:
+                if pos['high_price'] >= pos['target_price']:
                     pos['target_hit'] = True
+
+                target_status = f"Pre-10AM Early Target ₹{early_target_price:.2f} (Disaster SL ₹{pre10am_disaster_sl:.2f})"
+                print(f"  • {ticker}: Start ₹{pos['day_open']:.2f} | Buy ₹{pos['entry_price']:.2f} | Current ₹{curr_price:.2f} (Day H ₹{pos['day_high']:.2f} / Day L ₹{pos['day_low']:.2f}) | {target_status}")
 
                 # Before 10:00 AM IST: Exit early if pre-10am target reached
                 if bar_high >= early_target_price:
@@ -205,22 +202,33 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
                     pos['exit_time'] = time_str
                     pnl_share = pre10_rs
                     total_pnl = round(pos['quantity'] * pnl_share, 2)
-                    
+
                     msg = f"🚀 *PRE-10AM EARLY TARGET HIT ALERT!* 🚀\nStock: *{ticker}*\nBought {pos['quantity']} shares @ ₹{pos['entry_price']:.2f}\nSold @ ₹{pos['exit_price']:.2f} (+₹{pre10_rs:.2f})\nNet Profit: *+₹{total_pnl:,.2f}*"
                     print(f"  🎉 {msg.replace('*', '')}")
                     send_telegram_message(msg)
+                elif bar_low <= pre10am_disaster_sl or curr_price <= pre10am_disaster_sl:
+                    pos['status'] = 'CLOSED'
+                    pos['exit_price'] = round(bar_open, 2) if bar_open < pre10am_disaster_sl else pre10am_disaster_sl
+                    pnl_share = round(pos['exit_price'] - pos['entry_price'], 2)
+                    pos['exit_reason'] = f'STOP_LOSS_HIT_PRE10AM (-₹{abs(pnl_share):g})'
+                    pos['exit_time'] = time_str
+                    total_pnl = round(pos['quantity'] * pnl_share, 2)
+
+                    msg = f"🔴 *PRE-10AM DISASTER STOP LOSS HIT!* ⚠️\nStock: *{ticker}*\nBought {pos['quantity']} shares @ ₹{pos['entry_price']:.2f}\nSold @ ₹{pos['exit_price']:.2f} ({pnl_share:+.2f})\nNet Loss: *₹{total_pnl:,.2f}*"
+                    print(f"  ⚠️ {msg.replace('*', '')}")
+                    send_telegram_message(msg)
             else:
-                # After 10:00 AM IST: Trailing Stop Loss Strategy
+                # After 10:00 AM IST: Unified Trailing Stop Loss Strategy
+                sl_at_bar_start = pos['stop_loss_price']
                 first_target_hit = False
-                if bar_high >= pos['target_price'] or pos['target_hit']:
+                if pos['high_price'] >= pos['target_price'] or pos['target_hit']:
                     if not pos['target_hit']:
                         pos['target_hit'] = True
                         first_target_hit = True
 
-                    points_above_target = max(0.0, pos['high_price'] - pos['target_price'])
-                    trailing_steps = int(points_above_target / step_rs) if step_rs > 0 else 0
-                    new_stop_loss = round(pos['initial_stop_loss'] + push_rs + trailing_steps * step_rs, 2)
-                    next_expected = round(pos['target_price'] + (trailing_steps + 1) * step_rs, 2)
+                    new_stop_loss, _, next_expected = compute_trailing_sl_level(
+                        pos['high_price'], pos['target_price'], pos['initial_stop_loss'], push_rs, step_rs
+                    )
 
                     if new_stop_loss > pos['stop_loss_price']:
                         old_sl = pos['stop_loss_price']
@@ -249,10 +257,15 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
                             print(f"  📈 {msg.replace('*', '')}")
                             send_telegram_message(msg)
 
-                # 2. Check Stop Loss Hit
+                _, _, next_exp_display = compute_trailing_sl_level(
+                    pos['high_price'], pos['target_price'], pos['initial_stop_loss'], push_rs, step_rs
+                )
+                target_status = f"🎯 TRAILING (Next Expected ₹{next_exp_display:.2f})" if pos['target_hit'] else f"Expected ₹{pos['target_price']:.2f}"
+                print(f"  • {ticker}: Start ₹{pos['day_open']:.2f} | Buy ₹{pos['entry_price']:.2f} | Current ₹{curr_price:.2f} (Day H ₹{pos['day_high']:.2f} / Day L ₹{pos['day_low']:.2f}) | SL ₹{pos['stop_loss_price']:.2f} | {target_status}")
+
+                # 2. Check Stop Loss Hit (with gap-aware fill)
                 sl_triggered = False
                 if pos['target_hit']:
-                    # Trailing stop loss check (exits when current price or bar low drops to/below stop loss)
                     if first_target_hit:
                         if curr_price <= pos['stop_loss_price']:
                             sl_triggered = True
@@ -262,9 +275,9 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
 
                     if sl_triggered:
                         pos['status'] = 'CLOSED'
-                        pos['exit_price'] = pos['stop_loss_price']
+                        pos['exit_price'] = round(bar_open, 2) if bar_open < sl_at_bar_start else pos['stop_loss_price']
                         pnl_share = round(pos['exit_price'] - pos['entry_price'], 2)
-                        pos['exit_reason'] = f'TARGET_MET_TRAILING_STOP (+₹{pnl_share:g})'
+                        pos['exit_reason'] = f'TARGET_MET_TRAILING_STOP (+₹{pnl_share:g})' if pnl_share >= 0 else f'TARGET_MET_TRAILING_STOP (-₹{abs(pnl_share):g})'
                         pos['exit_time'] = time_str
                         total_pnl = round(pos['quantity'] * pnl_share, 2)
 
@@ -272,8 +285,8 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
                             f"🎯 *TRAILING STOP LOSS HIT! (PROFIT LOCKED)* 💰\n"
                             f"Stock: *{ticker}*\n"
                             f"Bought {pos['quantity']} shares @ ₹{pos['entry_price']:.2f}\n"
-                            f"Sold @ ₹{pos['exit_price']:.2f} (+₹{pnl_share:.2f}/share)\n"
-                            f"Profit Locked: *+₹{total_pnl:,.2f}* 🎉"
+                            f"Sold @ ₹{pos['exit_price']:.2f} ({pnl_share:+.2f}/share)\n"
+                            f"Profit Locked: *₹{total_pnl:+,.2f}* 🎉"
                         )
                         print(f"  🎉 {msg.replace('*', '')}")
                         send_telegram_message(msg)
@@ -282,17 +295,17 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
                     # Initial Stop Loss mode (before target hit)
                     if curr_price <= pos['stop_loss_price'] or bar_low <= pos['stop_loss_price']:
                         pos['status'] = 'CLOSED'
-                        pos['exit_price'] = pos['stop_loss_price']
-                        pos['exit_reason'] = f'STOP_LOSS_HIT (-₹{sl_rs:g})'
+                        pos['exit_price'] = round(bar_open, 2) if bar_open < sl_at_bar_start else pos['stop_loss_price']
+                        pnl_share = round(pos['exit_price'] - pos['entry_price'], 2)
+                        pos['exit_reason'] = f'STOP_LOSS_HIT (-₹{abs(pnl_share):g})'
                         pos['exit_time'] = time_str
-                        pnl_share = -sl_rs
                         total_pnl = round(pos['quantity'] * pnl_share, 2)
 
                         msg = (
                             f"🔴 *STOP LOSS TRIGGERED!* ⚠️\n"
                             f"Stock: *{ticker}*\n"
                             f"Bought {pos['quantity']} shares @ ₹{pos['entry_price']:.2f}\n"
-                            f"Sold @ ₹{pos['exit_price']:.2f} (-₹{sl_rs:.2f})\n"
+                            f"Sold @ ₹{pos['exit_price']:.2f} ({pnl_share:+.2f})\n"
                             f"Net Loss: *₹{total_pnl:,.2f}*"
                         )
                         print(f"  ⚠️ {msg.replace('*', '')}")
@@ -344,7 +357,8 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
                         pre_10am_target_rupees=pos['pre_10am_target_rupees'],
                         trailing_sl_push=pos['trailing_sl_push'],
                         trailing_sl_step=pos['trailing_sl_step'],
-                        entry_time=pos.get('entry_time')
+                        entry_time=pos.get('entry_time'),
+                        pre_10am_disaster_sl_rupees=pos.get('pre_10am_disaster_sl_rupees')
                     )
                     if sim.get('exit_reason') and sim['exit_reason'] not in ['SESSION_PENDING', 'MARKET_NOT_OPEN_YET']:
                         pos['status'] = 'CLOSED'
@@ -405,7 +419,8 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
                         pre_10am_target_rupees=pos['pre_10am_target_rupees'],
                         trailing_sl_push=pos['trailing_sl_push'],
                         trailing_sl_step=pos['trailing_sl_step'],
-                        entry_time=pos.get('entry_time')
+                        entry_time=pos.get('entry_time'),
+                        pre_10am_disaster_sl_rupees=pos.get('pre_10am_disaster_sl_rupees')
                     )
                     pos['status'] = 'CLOSED'
                     pos['exit_price'] = sim['exit_price']

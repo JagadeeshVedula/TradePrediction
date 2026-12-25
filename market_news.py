@@ -68,6 +68,8 @@ def fetch_global_market_cues() -> Dict[str, Any]:
         "asian_markets": {},
         "indian_status": "NEUTRAL",
         "indian_avg_pct": 0.0,
+        "nifty_above_vwap": None,
+        "nifty_vwap": None,
         "global_status": "NEUTRAL",
         "global_avg_pct": 0.0,
         "overall_tone": "NEUTRAL",
@@ -144,6 +146,24 @@ def fetch_global_market_cues() -> Dict[str, Any]:
         results["indian_avg_pct"] = round(ind_avg, 2)
         if ind_pcts:
             results["indian_status"] = "GREEN" if ind_avg >= 0 else "RED"
+
+        # Check live Nifty 50 intraday trend relative to intraday VWAP/TWAP
+        try:
+            nifty_5m = yf.download("^NSEI", period="1d", interval="5m", progress=False)
+            if not nifty_5m.empty:
+                if hasattr(nifty_5m.columns, "nlevels") and nifty_5m.columns.nlevels > 1:
+                    nifty_5m.columns = nifty_5m.columns.get_level_values(0)
+                typical = (nifty_5m["High"] + nifty_5m["Low"] + nifty_5m["Close"]) / 3.0
+                vol_s = nifty_5m["Volume"].fillna(0) if "Volume" in nifty_5m.columns else None
+                if vol_s is not None and float(vol_s.sum()) > 0:
+                    nifty_vwap = float((typical * vol_s).sum() / float(vol_s.sum()))
+                else:
+                    nifty_vwap = float(typical.mean())
+                last_n = float(nifty_5m["Close"].iloc[-1])
+                results["nifty_vwap"] = round(nifty_vwap, 2)
+                results["nifty_above_vwap"] = bool(last_n >= nifty_vwap)
+        except Exception:
+            pass
 
         # Calculate overall global market tone
         us_pcts = [v["change_pct"] for v in results["us_markets"].values()]
@@ -264,6 +284,8 @@ def get_market_context_summary() -> Dict[str, Any]:
         "indian_markets": global_cues.get("indian_markets", {}),
         "indian_status": global_cues.get("indian_status", "NEUTRAL"),
         "indian_avg_pct": global_cues.get("indian_avg_pct", 0.0),
+        "nifty_above_vwap": global_cues.get("nifty_above_vwap"),
+        "nifty_vwap": global_cues.get("nifty_vwap"),
         "global_status": global_cues.get("global_status", "NEUTRAL"),
         "global_avg_pct": global_cues.get("global_avg_pct", 0.0),
         "news_items": news_items,

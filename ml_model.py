@@ -19,7 +19,9 @@ from config import (
     MODEL_PATH, SCALER_PATH, DEFAULT_GAIN_TARGET_PCT, DEFAULT_STOP_LOSS_PCT,
     TOP_N_PREDICTIONS, SUPABASE_BUCKET, MAX_STOCK_PRICE, INVESTMENT_PER_STOCK,
     PROFIT_TARGET_INR, STOP_LOSS_INR, TRAILING_SL_PUSH_INR, TRAILING_SL_STEP_INR,
-    MIN_AI_CONFIDENCE_THRESHOLD, compute_trade_risk_levels
+    MIN_AI_CONFIDENCE_THRESHOLD, MIN_DAILY_TURNOVER_CR, ENTRY_CUTOFF_TIME_IST,
+    MAX_PICKS_PER_SECTOR, get_ticker_sector, estimate_trade_charges,
+    compute_trade_risk_levels
 )
 from data_fetcher import (
     FEATURE_COLUMNS,
@@ -114,12 +116,26 @@ class TechStockPredictor:
         if X.empty or len(X) < 100:
             raise ValueError("Insufficient historical stock data fetched for training model.")
 
-        print(f"📊 Training Ensemble Model on {len(X)} historical samples...")
+        print(f"📊 Training Ensemble Model on {len(X)} historical samples (with 20% Out-of-Sample check)...")
+        split_idx = max(20, int(len(X) * 0.8))
+        oos_mae = None
+        if len(X) - split_idx >= 10:
+            oos_scaler = StandardScaler()
+            X_tr = oos_scaler.fit_transform(X.iloc[:split_idx])
+            X_val = oos_scaler.transform(X.iloc[split_idx:])
+            y_tr, y_val = y.iloc[:split_idx], y.iloc[split_idx:]
+            rf_val = RandomForestRegressor(n_estimators=120, max_depth=7, min_samples_leaf=8, random_state=42)
+            gb_val = GradientBoostingRegressor(n_estimators=100, max_depth=4, min_samples_leaf=8, random_state=42)
+            rf_val.fit(X_tr, y_tr)
+            gb_val.fit(X_tr, y_tr)
+            oos_preds = (rf_val.predict(X_val) + gb_val.predict(X_val)) / 2.0
+            oos_mae = float(mean_absolute_error(y_val, oos_preds))
+
         self.scaler = StandardScaler()
         X_scaled = self.scaler.fit_transform(X)
 
-        self.model_rf = RandomForestRegressor(n_estimators=100, max_depth=8, random_state=42)
-        self.model_gb = GradientBoostingRegressor(n_estimators=100, max_depth=5, random_state=42)
+        self.model_rf = RandomForestRegressor(n_estimators=120, max_depth=7, min_samples_leaf=8, random_state=42)
+        self.model_gb = GradientBoostingRegressor(n_estimators=100, max_depth=4, min_samples_leaf=8, random_state=42)
 
         self.model_rf.fit(X_scaled, y)
         self.model_gb.fit(X_scaled, y)
@@ -128,9 +144,10 @@ class TechStockPredictor:
         preds_gb = self.model_gb.predict(X_scaled)
         preds_ensemble = (preds_rf + preds_gb) / 2.0
         
-        mae = float(mean_absolute_error(y, preds_ensemble))
+        in_sample_mae = float(mean_absolute_error(y, preds_ensemble))
+        mae = oos_mae if oos_mae is not None else in_sample_mae
         self.save_model()
-        print(f"✅ Training completed. Baseline Model MAE: {mae:.4f}")
+        print(f"✅ Training completed. Out-of-Sample MAE: {mae:.4f} (In-Sample MAE: {in_sample_mae:.4f})")
         return mae, len(X)
 
     def _generate_signal_reason(self, features: Dict[str, float]) -> str:
@@ -161,10 +178,74 @@ class TechStockPredictor:
 
         return ", ".join(reasons) if reasons else "Positive Technical Structure"
 
+    @staticmethod
+    def score_technical_confluence(
+        features: Dict[str, float],
+        expected_gain: float,
+        intraday_gain: float = None,
+        above_vwap: bool = None,
+        recent_sl_count: int = 0
+    ) -> float:
+        """
+        Deterministic, volatility-aware & anti-chase quantitative confidence score (45.0 - 98.5).
+        Shared identically by live screening and walk-forward historical backtesting.
+        """
+        rsi = features.get('rsi_14', 50)
+        vol_ratio = features.get('volume_ratio', 1.0)
+        mom1d = features.get('momentum_1d', 0)
+        macd_hist = features.get('macd_hist', 0)
+        ema9_diff = features.get('ema_9_diff', 0)
+        atr_pct = features.get('atr_pct', 1.5)
+
+        conf = 58.0 + max(0.0, min(expected_gain, 2.5) * 6.0)
+        if 45.0 <= rsi <= 64.0:
+            conf += 8.0
+        elif rsi < 40.0:
+            conf += 4.0
+        elif rsi > 72.0:
+            conf -= 6.0
+
+        if vol_ratio >= 1.4:
+            conf += 10.0
+        elif vol_ratio >= 1.1:
+            conf += 6.0
+
+        if macd_hist > 0:
+            conf += 6.0
+
+        if 0.0 < ema9_diff < 2.5:
+            conf += 6.0
+
+        if 0.0 < mom1d < 2.5:
+            conf += 4.0
+
+        if intraday_gain is not None:
+            if 0.15 <= intraday_gain <= 1.0 and above_vwap:
+                conf += 6.0
+            elif 1.0 < intraday_gain <= 1.5 and above_vwap:
+                conf += 2.0
+            elif intraday_gain > 1.5:
+                conf -= 8.0
+            elif intraday_gain <= -0.8:
+                conf -= 8.0
+            elif intraday_gain < 0 and above_vwap is False:
+                conf -= 4.0
+
+        if atr_pct > 3.2:
+            conf -= 5.0
+
+        if recent_sl_count >= 2:
+            conf -= 3.0
+
+        return round(min(98.5, max(45.0, conf)), 1)
+
     def predict_top_5_gainers(self, tickers: List[str]) -> List[Dict[str, Any]]:
         """Analyze Indian stock universe (all stocks < Rs. 500) and predict highest-conviction gainers (>= 90% confidence) with Gemini AI."""
         if not self.model_rf or not self.scaler:
             print("⚠️ No pre-trained model found. Training initial model baseline...")
+            self.train_baseline(tickers)
+        elif hasattr(self.scaler, "n_features_in_") and isinstance(self.scaler.n_features_in_, int) and self.scaler.n_features_in_ != len(FEATURE_COLUMNS):
+            print("⚠️ Saved scaler feature count mismatch. Retraining baseline cleanly...")
             self.train_baseline(tickers)
 
         results = []
@@ -199,6 +280,16 @@ class TechStockPredictor:
             if starting_price <= 0 or (MAX_STOCK_PRICE and starting_price >= MAX_STOCK_PRICE):
                 continue
 
+            # Liquidity floor: skip micro-turnover stocks (< Rs. 10 Cr/day) to prevent slippage whipsaws
+            avg_turnover_cr = data.get('avg_turnover_cr')
+            if avg_turnover_cr is not None and avg_turnover_cr > 0 and avg_turnover_cr < MIN_DAILY_TURNOVER_CR:
+                continue
+
+            entry_time = data.get('entry_time', '')
+            # Live intraday cutoff guard: avoid taking fresh setups after 13:45 IST
+            if entry_time and ENTRY_CUTOFF_TIME_IST < entry_time < "15:30":
+                continue
+
             day_open = round(float(data.get('day_open') or starting_price), 2)
             day_high = round(float(data.get('day_high') or starting_price), 2)
             day_low = round(float(data.get('day_low') or starting_price), 2)
@@ -211,67 +302,21 @@ class TechStockPredictor:
             pred_gb = self.model_gb.predict(scaled_features)[0]
             expected_gain = (pred_rf * 0.5) + (pred_gb * 0.5)
 
-            # Anti-chase, volatility-aware confidence score based on technical confluence
-            rsi = features.get('rsi_14', 50)
-            vol_ratio = features.get('volume_ratio', 1.0)
-            mom1d = features.get('momentum_1d', 0)
-            macd_hist = features.get('macd_hist', 0)
-            ema9_diff = features.get('ema_9_diff', 0)
             atr_pct = features.get('atr_pct', 1.5)
             intraday_gain = data.get('intraday_gain_pct')
             above_vwap = data.get('above_vwap')
-            entry_time = data.get('entry_time', '')
-            
-            # Base confidence score + capped ML gain contribution
-            conf = 58.0 + max(0.0, min(expected_gain, 2.5) * 6.0)
-            # Healthy RSI sweet spot (+8 pts), penalize overbought chasing (-6 pts)
-            if 45.0 <= rsi <= 64.0:
-                conf += 8.0
-            elif rsi < 40.0:
-                conf += 4.0  # Oversold bounce
-            elif rsi > 72.0:
-                conf -= 6.0  # Overbought top-chasing risk
-            # Volume surge (+6 to +10 pts)
-            if vol_ratio >= 1.4:
-                conf += 10.0
-            elif vol_ratio >= 1.1:
-                conf += 6.0
-            # MACD bullish crossover (+6 pts)
-            if macd_hist > 0:
-                conf += 6.0
-            # Trend support above 9 EMA without over-extension (+6 pts)
-            if 0.0 < ema9_diff < 2.5:
-                conf += 6.0
-            # Positive controlled 1-day momentum (+4 pts)
-            if 0.0 < mom1d < 2.5:
-                conf += 4.0
 
-            # Live intraday price confirmation with anti-chase guard
-            if intraday_gain is not None:
-                if 0.15 <= intraday_gain <= 1.0 and above_vwap:
-                    conf += 6.0
-                elif 1.0 < intraday_gain <= 1.5 and above_vwap:
-                    conf += 2.0
-                elif intraday_gain > 1.5:
-                    conf -= 8.0   # Avoid buying extended morning spikes
-                elif intraday_gain <= -0.8:
-                    conf -= 8.0
-                elif intraday_gain < 0 and above_vwap is False:
-                    conf -= 4.0
-
-            # Volatility guard against wild erratic stocks (ATR > 3.2%)
-            if atr_pct > 3.2:
-                conf -= 5.0
-
-            # Cooldown penalty if ticker suffered repeated recent stop-losses
-            if recent_sl_counts.get(ticker, 0) >= 2:
-                conf -= 3.0
-
-            confidence = min(98.5, max(45.0, conf))
+            confidence = self.score_technical_confluence(
+                features=features,
+                expected_gain=expected_gain,
+                intraday_gain=intraday_gain,
+                above_vwap=above_vwap,
+                recent_sl_count=recent_sl_counts.get(ticker, 0),
+            )
             target_gain_pct = round(max(expected_gain, DEFAULT_GAIN_TARGET_PCT), 2)
 
-            # Adaptive Nifty 50 risk levels (target +0.8%, SL -0.8%, trailing SL locks positive profit)
-            risk_levels = compute_trade_risk_levels(starting_price)
+            # Volatility-scaled positive payoff risk levels (1.57:1 R:R, +0.6% trailing lock)
+            risk_levels = compute_trade_risk_levels(starting_price, atr_pct=atr_pct)
             target_price = round(starting_price + risk_levels['target_rupees'], 2)
             stop_loss = round(starting_price - risk_levels['stop_loss_rupees'], 2)
 
@@ -286,6 +331,7 @@ class TechStockPredictor:
 
             results.append({
                 'ticker': ticker,
+                'sector': get_ticker_sector(ticker),
                 'starting_price': starting_price,
                 'buy_price': starting_price,
                 'day_open': day_open,
@@ -294,10 +340,13 @@ class TechStockPredictor:
                 'entry_time': entry_time,
                 'intraday_gain_pct': intraday_gain,
                 'above_vwap': above_vwap,
+                'atr_pct': round(float(atr_pct), 2),
+                'avg_turnover_cr': avg_turnover_cr,
                 'expected_gain_pct': target_gain_pct,
                 'target_price': target_price,
                 'stop_loss': stop_loss,
-                'confidence_score': round(confidence, 1),
+                'confidence_score': confidence,
+                'quant_confidence': confidence,
                 'quantity': quantity,
                 'invested_amount': invested_amount,
                 'features': features,
@@ -314,10 +363,15 @@ class TechStockPredictor:
         market_context = get_market_context_summary()
         self.last_market_context = market_context
 
-        # Apply Indian market headwind adjustment when Nifty/Sensex are clearly RED
+        # Apply Indian market headwind adjustment when Nifty/Sensex are clearly RED or below Nifty VWAP
         if market_context.get("indian_status") == "RED" and market_context.get("indian_avg_pct", 0.0) <= -0.35:
             for item in results:
                 item['confidence_score'] = round(max(45.0, item['confidence_score'] - 4.0), 1)
+                item['quant_confidence'] = item['confidence_score']
+        if market_context.get("nifty_above_vwap") is False:
+            for item in results:
+                item['confidence_score'] = round(max(45.0, item['confidence_score'] - 3.0), 1)
+                item['quant_confidence'] = item['confidence_score']
 
         # Sort by confidence score (highest accuracy) and expected gain % descending
         results.sort(key=lambda x: (x['confidence_score'], x['expected_gain_pct']), reverse=True)
@@ -332,16 +386,27 @@ class TechStockPredictor:
         top_picks = analyze_and_rank_predictions_with_gemini(top_candidates, market_context)
         self.last_evaluated_picks = market_context.get("_evaluated_picks") or top_picks or top_candidates[:TOP_N_PREDICTIONS]
 
-        # Enforce >= MIN_AI_CONFIDENCE_THRESHOLD (90%): if ANY stock has >= 90% confidence, buy (up to Top 2)
+        # Enforce >= MIN_AI_CONFIDENCE_THRESHOLD (90%) AND sector diversification cap (max 1 per sector)
         qualifying = [p for p in top_picks if p.get('confidence_score', 0.0) >= MIN_AI_CONFIDENCE_THRESHOLD]
         if not qualifying:
             print(f"⚠️ [AI Engine]: 0/{TOP_N_PREDICTIONS} stocks met >={MIN_AI_CONFIDENCE_THRESHOLD:.0f}% confidence threshold.")
             return []
 
-        for rank, item in enumerate(qualifying[:TOP_N_PREDICTIONS], start=1):
+        diversified_picks = []
+        sector_counts: Dict[str, int] = {}
+        for item in qualifying:
+            sec = item.get('sector') or get_ticker_sector(item['ticker'])
+            if sector_counts.get(sec, 0) >= MAX_PICKS_PER_SECTOR:
+                continue
+            sector_counts[sec] = sector_counts.get(sec, 0) + 1
+            diversified_picks.append(item)
+            if len(diversified_picks) >= TOP_N_PREDICTIONS:
+                break
+
+        for rank, item in enumerate(diversified_picks, start=1):
             item['rank'] = rank
 
-        return qualifying[:TOP_N_PREDICTIONS]
+        return diversified_picks
 
     def retrain_evening_feedback_loop(self, date_str: str, universe_tickers: List[str]) -> Dict[str, Any]:
         """Post-close market feedback loop: evaluate 1-minute intraday trades and retrain model."""
@@ -407,23 +472,17 @@ class TechStockPredictor:
                     existing_trade['exit_price'] = ex_exit_p
                     existing_trade['pnl_per_share'] = round(ex_exit_p - entry_price, 2)
 
-            # Replay 1m bars from entry_time onwards using exact per-stock risk levels
+            # Replay 1m bars from entry_time onwards using exact per-stock risk levels (no divergence on <= Rs 125)
             entry_time = extract_entry_time_from_prediction(p, date_str)
-            risk_levels = compute_trade_risk_levels(entry_price)
+            risk_levels = compute_trade_risk_levels(entry_price, atr_pct=p.get('atr_pct'))
             p_target_rs = round(float(p.get('target_price') or (entry_price + risk_levels['target_rupees'])) - entry_price, 2)
             p_sl_rs = round(entry_price - float(p.get('stop_loss') or (entry_price - risk_levels['stop_loss_rupees'])), 2)
             p_target_rs = p_target_rs if p_target_rs > 0 else risk_levels['target_rupees']
             p_sl_rs = p_sl_rs if p_sl_rs > 0 else risk_levels['stop_loss_rupees']
 
-            # Preserve legacy +1/+2 unit-test explicit overrides if target_rs/sl_rs match floor, else use adaptive push/step
-            if p_target_rs <= PROFIT_TARGET_INR and p_sl_rs <= STOP_LOSS_INR and entry_price < 500:
-                p_push_rs = TRAILING_SL_PUSH_INR
-                p_step_rs = TRAILING_SL_STEP_INR
-                p_pre10_rs = risk_levels['pre_10am_target_rupees']
-            else:
-                p_push_rs = risk_levels['trailing_sl_push']
-                p_step_rs = risk_levels['trailing_sl_step']
-                p_pre10_rs = risk_levels['pre_10am_target_rupees']
+            p_push_rs = risk_levels['trailing_sl_push']
+            p_step_rs = risk_levels['trailing_sl_step']
+            p_pre10_rs = risk_levels['pre_10am_target_rupees']
 
             sim_trade = evaluate_intraday_trade_1m(
                 ticker=ticker,
@@ -434,7 +493,8 @@ class TechStockPredictor:
                 pre_10am_target_rupees=p_pre10_rs,
                 trailing_sl_push=p_push_rs,
                 trailing_sl_step=p_step_rs,
-                entry_time=entry_time
+                entry_time=entry_time,
+                pre_10am_disaster_sl_rupees=risk_levels['pre_10am_disaster_sl_rupees']
             )
 
             # Determine final exit: prioritize verified trailing profit over an erroneous MARKET_CLOSE loss
@@ -460,6 +520,8 @@ class TechStockPredictor:
             exit_price = trade['exit_price']
             pnl_per_share = trade['pnl_per_share']
             total_pnl = round(quantity * pnl_per_share, 2)
+            charges = estimate_trade_charges(entry_price, exit_price, quantity)
+            net_pnl = round(total_pnl - charges, 2)
             pnl_pct = round((total_pnl / invested_amount) * 100, 2) if invested_amount > 0 else 0.0
 
             status = "TARGET_MET" if "TARGET" in trade['exit_reason'] else ("STOP_LOSS" if "STOP_LOSS" in trade['exit_reason'] else ("GAIN" if pnl_per_share > 0 else "FALL"))
@@ -503,6 +565,8 @@ class TechStockPredictor:
                 'invested_amount': invested_amount,
                 'pnl_per_share': pnl_per_share,
                 'total_pnl': total_pnl,
+                'charges': charges,
+                'net_pnl': net_pnl,
                 'pnl_pct': pnl_pct,
                 'actual_gain_pct': pnl_pct,
                 'max_gain_pct': round(((day_high_p - entry_price) / entry_price) * 100, 2) if entry_price > 0 else 0.0,
@@ -521,21 +585,36 @@ class TechStockPredictor:
         win_rate = (wins / total * 100) if total > 0 else 0.0
 
 
-        # Retrain model with updated feedback data
+        # Retrain model with updated feedback data + chronological out-of-sample check
         print(f"🤖 Continuous Retraining Loop: Retraining ML model with today's ({date_str}) actual market feedback...")
         X_hist, y_hist = fetch_historical_training_dataset(universe_tickers, period="6mo")
-        
+
         if not X_hist.empty:
+            split_idx = max(20, int(len(X_hist) * 0.8))
+            oos_mae = None
+            if len(X_hist) - split_idx >= 10:
+                oos_scaler = StandardScaler()
+                X_tr = oos_scaler.fit_transform(X_hist.iloc[:split_idx])
+                X_val = oos_scaler.transform(X_hist.iloc[split_idx:])
+                y_tr, y_val = y_hist.iloc[:split_idx], y_hist.iloc[split_idx:]
+                rf_val = RandomForestRegressor(n_estimators=120, max_depth=7, min_samples_leaf=8, random_state=42)
+                gb_val = GradientBoostingRegressor(n_estimators=100, max_depth=4, min_samples_leaf=8, random_state=42)
+                rf_val.fit(X_tr, y_tr)
+                gb_val.fit(X_tr, y_tr)
+                oos_preds = (rf_val.predict(X_val) + gb_val.predict(X_val)) / 2.0
+                oos_mae = float(mean_absolute_error(y_val, oos_preds))
+
             self.scaler = StandardScaler()
             X_scaled = self.scaler.fit_transform(X_hist)
             self.model_rf.fit(X_scaled, y_hist)
             self.model_gb.fit(X_scaled, y_hist)
             self.save_model()
-            
+
             preds_rf = self.model_rf.predict(X_scaled)
             preds_gb = self.model_gb.predict(X_scaled)
             preds_ens = (preds_rf + preds_gb) / 2.0
-            mae = float(mean_absolute_error(y_hist, preds_ens))
+            in_sample_mae = float(mean_absolute_error(y_hist, preds_ens))
+            mae = oos_mae if oos_mae is not None else in_sample_mae
         else:
             mae = 0.0
 

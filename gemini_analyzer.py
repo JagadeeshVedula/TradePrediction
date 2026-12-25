@@ -12,6 +12,7 @@ from config import (
     STOP_LOSS_PCT,
     TRAILING_LOCK_PCT,
     TRAILING_STEP_PCT,
+    PRE_10AM_DISASTER_STOP_PCT,
     TOP_N_PREDICTIONS,
     MIN_AI_CONFIDENCE_THRESHOLD,
     compute_trade_risk_levels
@@ -147,10 +148,11 @@ def analyze_and_rank_predictions_with_gemini(
     candidate_summary = []
     for c in candidates:
         buy_p = c.get("buy_price", c["starting_price"])
-        atr_pct = c.get("features", {}).get("atr_pct", 1.5)
-        risk_lvl = compute_trade_risk_levels(buy_p)
+        atr_pct = c.get("atr_pct") or c.get("features", {}).get("atr_pct", 1.5)
+        risk_lvl = compute_trade_risk_levels(buy_p, atr_pct=atr_pct)
         candidate_summary.append({
             "ticker": c["ticker"],
+            "sector": c.get("sector", ""),
             "day_open": c.get("day_open", buy_p),
             "buy_price": buy_p,
             "day_high": c.get("day_high", buy_p),
@@ -159,6 +161,8 @@ def analyze_and_rank_predictions_with_gemini(
             "intraday_gain_pct": c.get("intraday_gain_pct"),
             "above_vwap": c.get("above_vwap"),
             "atr_pct": round(atr_pct, 2),
+            "avg_turnover_cr": c.get("avg_turnover_cr"),
+            "quant_confidence": c.get("quant_confidence", c.get("confidence_score")),
             "target_rs": risk_lvl["target_rupees"],
             "stop_loss_rs": risk_lvl["stop_loss_rupees"],
             "expected_gain_pct": c.get("expected_gain_pct", 2.0),
@@ -171,22 +175,24 @@ def analyze_and_rank_predictions_with_gemini(
 
     ind_status = market_context.get("indian_status", "NEUTRAL")
     ind_avg = market_context.get("indian_avg_pct", 0.0)
+    nifty_vwap_ok = market_context.get("nifty_above_vwap")
     glob_status = market_context.get("global_status", "NEUTRAL")
     glob_avg = market_context.get("global_avg_pct", 0.0)
+    nifty_vwap_str = "ABOVE VWAP" if nifty_vwap_ok is True else ("BELOW VWAP (BEARISH INTRADAY TREND)" if nifty_vwap_ok is False else "N/A")
 
     prompt = f"""
 You are an elite Wall Street & Dalal Street Quantitative Market Strategist and AI Trading Engine.
-Your task is to select up to TOP {TOP_N_PREDICTIONS} INDIAN STOCKS (< ₹500) with the HIGHEST CONFIDENCE AND ACCURACY (>= {MIN_AI_CONFIDENCE_THRESHOLD:.0f}%) for intraday trading today on the National Stock Exchange (NSE), evaluated right now at the live `buy_price`.
+Your task is to select up to TOP {TOP_N_PREDICTIONS} INDIAN STOCKS (< ₹500) from DIFFERENT sectors with the HIGHEST CONFIDENCE AND ACCURACY (>= {MIN_AI_CONFIDENCE_THRESHOLD:.0f}%) for intraday trading today on the National Stock Exchange (NSE), evaluated right now at the live `buy_price`.
 
 ### INTRADAY TRADING STRATEGY RULES:
-- Universe: All liquid NSE stocks priced strictly under ₹500.
+- Universe: Liquid NSE stocks priced strictly under ₹500 (>= ₹10 Cr/day turnover). Pick at most 1 stock per sector.
 - Assumed Capital Allocation: ₹25,000 per stock (entered at the current live `buy_price`).
 - Risk & Exit Strategy:
-  * Pre-10:00 AM IST: Early target exit at +2.5% (min +₹10.00).
-  * Post-10:00 AM IST: Target at +{PROFIT_TARGET_PCT*100:.1f}% above `buy_price` (min +₹1.00); Initial Stop-Loss is -{STOP_LOSS_PCT*100:.1f}% below `buy_price` (min -₹1.00). Upon hitting Target, SL immediately locks +{TRAILING_LOCK_PCT*100:.1f}% profit and trails +{TRAILING_STEP_PCT*100:.2f}% upward.
+  * Pre-10:00 AM IST: Early target exit at +2.5% (min +₹10.00), protected by -{PRE_10AM_DISASTER_STOP_PCT*100:.1f}% disaster stop.
+  * Post-10:00 AM IST: ATR-adaptive Target at ~+{PROFIT_TARGET_PCT*100:.1f}% above `buy_price` (min +₹1.00); Initial Stop-Loss is ~-{STOP_LOSS_PCT*100:.1f}% below `buy_price` (min -₹1.00). Upon hitting Target, SL immediately locks +{TRAILING_LOCK_PCT*100:.1f}% profit and trails +{TRAILING_STEP_PCT*100:.2f}% upward.
 
 ### LIVE MARKET STATUS (INDIAN & GLOBAL CUES):
-Indian Market Status: {ind_status} ({ind_avg:+.2f}%) | Global Cues Status: {glob_status} ({glob_avg:+.2f}%) | Overall Tone: {market_context.get("overall_tone", "NEUTRAL")}
+Indian Market Status: {ind_status} ({ind_avg:+.2f}%) | Nifty 50 Intraday VWAP: {nifty_vwap_str} | Global Cues Status: {glob_status} ({glob_avg:+.2f}%) | Overall Tone: {market_context.get("overall_tone", "NEUTRAL")}
 {market_context.get("summary_text", "US and Asian indices mixed.")}
 
 ### DOMESTIC FINANCIAL NEWS (MONEYCONTROL & TIMES OF INDIA):
@@ -248,6 +254,20 @@ Return ONLY a valid JSON array of up to {TOP_N_PREDICTIONS} objects in this stru
             start_p = base_cand.get("buy_price", base_cand["starting_price"])
             entry_t = base_cand.get("entry_time", "")
             conf = float(item.get("confidence_score", base_cand.get("confidence_score", 85.0)))
+
+            # Hard anti-inflation guardrails: Gemini can veto/rank down, not inflate weak setups >= 90%
+            quant_conf = float(base_cand.get("quant_confidence", base_cand.get("confidence_score", 85.0)))
+            conf = min(conf, quant_conf + 6.0)
+            cand_atr = float(base_cand.get("atr_pct") or base_cand.get("features", {}).get("atr_pct", 1.5))
+            cand_gain = base_cand.get("intraday_gain_pct")
+            cand_vwap = base_cand.get("above_vwap")
+            if quant_conf < 82.0 or cand_atr > 3.2:
+                conf = min(conf, 88.5)
+            if cand_gain is not None and (cand_gain > 1.5 or cand_vwap is False):
+                conf = min(conf, 88.5)
+            if market_context.get("nifty_above_vwap") is False and market_context.get("indian_status") == "RED":
+                conf = min(conf, 88.5)
+
             reasons = item.get("signal_reasons") or base_cand.get("signal_reasons", "Strong Bullish Catalyst")
             catalyst = item.get("catalyst", "")
             if catalyst and catalyst not in reasons:
@@ -259,13 +279,15 @@ Return ONLY a valid JSON array of up to {TOP_N_PREDICTIONS} objects in this stru
             sel_basis = item.get("selection_basis") or f"Bullish technical indicators aligned with {catalyst or 'sectoral momentum'}."
             news_imp = item.get("news_impact") or ("; ".join(base_cand.get("recent_news", [])) if base_cand.get("recent_news") else "Benefiting from positive broader market sentiment.")
 
-            risk_lvl = compute_trade_risk_levels(start_p)
+            risk_lvl = compute_trade_risk_levels(start_p, atr_pct=cand_atr)
             target_p = base_cand.get("target_price") or round(start_p + risk_lvl["target_rupees"], 2)
             stop_l = base_cand.get("stop_loss") or round(start_p - risk_lvl["stop_loss_rupees"], 2)
 
             final_picks.append({
                 "rank": len(final_picks) + 1,
                 "ticker": ticker,
+                "sector": base_cand.get("sector", ""),
+                "atr_pct": cand_atr,
                 "starting_price": start_p,
                 "buy_price": start_p,
                 "day_open": base_cand.get("day_open", start_p),

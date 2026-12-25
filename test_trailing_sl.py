@@ -944,5 +944,167 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
         self.assertEqual(picks, [])
         self.assertLess(predictor.last_candidates[0]['confidence_score'], 90.0)
 
+    def test_positive_risk_reward_atr_scaling_and_charges(self):
+        """
+        Verify hardened positive payoff brackets (Target > SL, profit lock > 0),
+        ATR volatility scaling, and NSE intraday transaction charge estimation.
+        """
+        from config import compute_trade_risk_levels, estimate_trade_charges
+
+        lvl_base = compute_trade_risk_levels(400.0)
+        self.assertGreater(lvl_base['target_rupees'], lvl_base['stop_loss_rupees'])
+        self.assertGreater(lvl_base['trailing_sl_push'], lvl_base['stop_loss_rupees'])
+
+        lvl_high_atr = compute_trade_risk_levels(400.0, atr_pct=2.7)
+        lvl_low_atr = compute_trade_risk_levels(400.0, atr_pct=1.0)
+        self.assertGreater(lvl_high_atr['target_rupees'], lvl_base['target_rupees'])
+        self.assertLess(lvl_low_atr['target_rupees'], lvl_base['target_rupees'])
+
+        charges = estimate_trade_charges(400.0, 405.0, 62)
+        self.assertGreater(charges, 20.0)
+        self.assertLess(charges, 50.0)
+
+    def test_pre_10am_disaster_stop_and_gap_down_slippage_fill(self):
+        """
+        Verify:
+        1. Pre-10:00 AM opening crash hits disaster stop loss (-1.5%) instead of holding unlimited loss.
+        2. Post-10:00 AM gap-down bar opening below active SL fills realistically at bar_open.
+        """
+        ist = ZoneInfo("Asia/Kolkata")
+        date_str = "2026-12-08"
+
+        # Case 1: Pre-10AM catastrophic crash (400 -> 392, > -1.5% disaster SL 394)
+        ts_crash = [
+            datetime.datetime(2026, 12, 8, 9, 25, tzinfo=ist),
+            datetime.datetime(2026, 12, 8, 10, 5, tzinfo=ist),
+        ]
+        df_crash = pd.DataFrame({
+            'Open':  [399.0, 391.0],
+            'High':  [399.5, 392.0],
+            'Low':   [392.0, 390.0],
+            'Close': [392.5, 391.5]
+        }, index=ts_crash)
+
+        with patch('data_fetcher.fetch_intraday_1m_data', return_value=df_crash):
+            res_crash = evaluate_intraday_trade_1m("CRASH.NS", 400.0, date_str)
+        self.assertIn("STOP_LOSS_HIT_PRE10AM", res_crash['exit_reason'])
+        self.assertEqual(res_crash['exit_price'], 394.0)
+
+        # Case 2: Post-10AM gap-down open (active SL=399.0, next bar opens at 395.0)
+        ts_gap = [
+            datetime.datetime(2026, 12, 8, 10, 5, tzinfo=ist),
+            datetime.datetime(2026, 12, 8, 10, 6, tzinfo=ist),
+        ]
+        df_gap = pd.DataFrame({
+            'Open':  [400.0, 395.0],
+            'High':  [400.2, 396.0],
+            'Low':   [399.5, 394.5],
+            'Close': [400.0, 395.5]
+        }, index=ts_gap)
+
+        with patch('data_fetcher.fetch_intraday_1m_data', return_value=df_gap):
+            res_gap = evaluate_intraday_trade_1m("GAP.NS", 400.0, date_str)
+        self.assertIn("STOP_LOSS_HIT", res_gap['exit_reason'])
+        self.assertEqual(res_gap['exit_price'], 395.0)
+
+    def test_sector_diversification_liquidity_and_cutoff_filters(self):
+        """
+        Verify:
+        1. Max 1 pick per sector (e.g. only 1 PSU_BANK pick; 2nd pick comes from a distinct sector).
+        2. Low-turnover microcaps (< MIN_DAILY_TURNOVER_CR) are excluded.
+        3. Late-day entries (> 13:45 IST) are blocked.
+        """
+        high_features = {
+            'rsi_14': 56.0, 'volume_ratio': 1.5, 'macd': 1.2, 'macd_signal': 0.5,
+            'macd_hist': 0.7, 'ema_9_diff': 1.2, 'ema_20_diff': 1.8, 'sma_50_diff': 2.5,
+            'atr_pct': 1.6, 'momentum_1d': 1.1, 'momentum_3d': 2.0, 'momentum_5d': 3.5,
+            'gap_pct': 0.2, 'intraday_range': 1.9
+        }
+
+        def mock_fetch(ticker):
+            base = {
+                'day_open': 150.0, 'day_high': 153.0, 'day_low': 149.0,
+                'starting_price': 152.0, 'buy_price': 152.0,
+                'entry_time': '10:00', 'intraday_gain_pct': 0.8, 'above_vwap': True,
+                'avg_turnover_cr': 45.0, 'features': high_features, 'ticker': ticker
+            }
+            if ticker == 'ILLIQUID.NS':
+                base['avg_turnover_cr'] = 2.0
+            elif ticker == 'LATEENTRY.NS':
+                base['entry_time'] = '14:15'
+            return base
+
+        predictor = TechStockPredictor()
+        with patch('ml_model.fetch_latest_ticker_features', side_effect=mock_fetch):
+            with patch.object(predictor, 'model_rf', MagicMock(predict=MagicMock(return_value=[2.6]))):
+                with patch.object(predictor, 'model_gb', MagicMock(predict=MagicMock(return_value=[2.6]))):
+                    with patch.object(predictor, 'scaler', MagicMock(transform=MagicMock(return_value=[[1]*len(FEATURE_COLUMNS)]))):
+                        with patch('ml_model.get_market_context_summary', return_value={'indian_status': 'GREEN', 'indian_avg_pct': 0.5, 'nifty_above_vwap': True, 'overall_tone': 'BULLISH', 'news_items': []}):
+                            with patch('ml_model.fetch_stock_specific_news', return_value=[]):
+                                with patch('ml_model.analyze_and_rank_predictions_with_gemini', side_effect=lambda cands, ctx: cands):
+                                    picks = predictor.predict_top_5_gainers(['CANBK.NS', 'PNB.NS', 'ILLIQUID.NS', 'LATEENTRY.NS', 'TATASTEEL.NS'])
+
+        picked_tickers = [p['ticker'] for p in picks]
+        self.assertEqual(len(picked_tickers), 2)
+        self.assertIn('CANBK.NS', picked_tickers)
+        self.assertIn('TATASTEEL.NS', picked_tickers)
+        self.assertNotIn('PNB.NS', picked_tickers)
+        self.assertNotIn('ILLIQUID.NS', picked_tickers)
+        self.assertNotIn('LATEENTRY.NS', picked_tickers)
+
+    def test_gemini_anti_inflation_guardrail_blocks_weak_setup(self):
+        """
+        Verify Gemini cannot inflate a weak or below-VWAP setup past the >= 90% cutoff.
+        """
+        from gemini_analyzer import analyze_and_rank_predictions_with_gemini
+        weak_cands = [{
+            'ticker': 'WEAK.NS', 'sector': 'IT', 'starting_price': 200.0, 'buy_price': 200.0,
+            'day_open': 202.0, 'day_high': 203.0, 'day_low': 198.0, 'entry_time': '10:00',
+            'intraday_gain_pct': -0.9, 'above_vwap': False, 'atr_pct': 2.0,
+            'confidence_score': 74.0, 'quant_confidence': 74.0, 'expected_gain_pct': 1.5,
+            'features': {'rsi_14': 48.0, 'volume_ratio': 1.0, 'macd_hist': 0.0, 'momentum_1d': -0.2, 'atr_pct': 2.0}
+        }]
+        fake_gemini_json = '[{"rank": 1, "ticker": "WEAK.NS", "confidence_score": 96.0, "expected_gain_pct": 2.5}]'
+        with patch('gemini_analyzer.is_gemini_configured', return_value=True):
+            with patch('gemini_analyzer.get_gemini_api_key', return_value='test-key-123456'):
+                with patch('gemini_analyzer._call_gemini_api', return_value=fake_gemini_json):
+                    picks = analyze_and_rank_predictions_with_gemini(weak_cands, {'indian_status': 'RED', 'nifty_above_vwap': False})
+        self.assertEqual(picks, [])
+
+    def test_walk_forward_backtest_zero_lookahead_and_net_pnl(self):
+        """
+        Verify walk-forward backtester runs cleanly on offline historical OHLCV data,
+        enforces chronological split, sector cap, and computes net after-charge returns.
+        """
+        from backtester import run_walk_forward_backtest, format_backtest_report_markdown
+
+        dates = pd.bdate_range(end="2026-12-24", periods=95)
+        preloaded = {}
+        for ticker, base_p, drift in [("TATASTEEL.NS", 140.0, 0.4), ("BEL.NS", 280.0, 0.6), ("CANBK.NS", 105.0, 0.3)]:
+            opens = [round(base_p + i * drift, 2) for i in range(len(dates))]
+            closes = [round(o * 1.014, 2) for o in opens]
+            highs = [round(o * 1.020, 2) for o in opens]
+            lows = [round(o * 0.996, 2) for o in opens]
+            vols = [3000000.0 + (i % 5) * 600000.0 for i in range(len(dates))]
+            preloaded[ticker] = pd.DataFrame({
+                'Open': opens, 'High': highs, 'Low': lows, 'Close': closes, 'Volume': vols
+            }, index=dates)
+
+        stats = run_walk_forward_backtest(
+            tickers=["TATASTEEL.NS", "BEL.NS", "CANBK.NS"],
+            lookback_days=20,
+            preloaded_data=preloaded,
+            confidence_threshold=75.0,
+        )
+        self.assertEqual(stats['status'], 'OK')
+        self.assertEqual(stats['sessions_evaluated'], 19)
+        self.assertGreater(stats['total_trades'], 0)
+        self.assertGreater(stats['total_charges'], 0)
+        self.assertLessEqual(stats['total_net_pnl'], stats['total_gross_pnl'])
+
+        md = format_backtest_report_markdown(stats)
+        self.assertIn("WALK-FORWARD BACKTEST REPORT", md)
+        self.assertIn("Net Realized P&L", md)
+
 if __name__ == '__main__':
     unittest.main()

@@ -1,7 +1,7 @@
 import time
 import datetime
 import sys
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 import pandas as pd
 
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
@@ -23,19 +23,18 @@ from data_fetcher import (
 from telegram_bot import send_telegram_message
 from market_calendar import is_market_holiday, format_market_holiday_message
 
-def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, single_pass: bool = False):
+def run_intraday_1m_tracker(
+    date_str: str = None,
+    interval_seconds: int = 60,
+    single_pass: bool = False,
+    max_minutes: Optional[float] = None
+) -> str:
     """
     1-Minute Intraday Monitoring Service:
     Polls active morning predictions every 60 seconds during market hours.
-    Evaluates:
-    - Pre-10:00 AM IST: Early target exit at +₹10.00
-    - Post-10:00 AM IST:
-      * When stock reaches target/expected amount (+₹1, e.g. 88 -> 89):
-        Stop loss is pushed by +1 (from 87 -> 88) and expected steps to 90.
-      * For every +₹1 increase in stock price (e.g. 90, 91):
-        Stop loss increases by +1 (e.g. 89, 90) and expected steps to 91, 92.
-      * If price hits trailing stop loss: Exits to lock in trailed level/profit.
-      * If stock does not reach target: Initial stop loss (-₹1, e.g. 87) triggers.
+    When `max_minutes` is provided and elapsed time reaches that cap before 15:30 IST,
+    saves live state cleanly and returns 'HANDOFF' so a chained continuation job can resume
+    tracking without hitting single-runner job time limits (enabling 10+ hour runs).
     """
     if not date_str:
         date_str = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")
@@ -46,9 +45,9 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
         holiday, _ = is_market_holiday(date_str)
         if holiday:
             print(format_market_holiday_message(date_str))
-            return
+            return "HOLIDAY"
         print(f"⚠️ No morning predictions found for date {date_str}. Please run morning mode first.")
-        return
+        return "NO_PREDICTIONS"
 
     print(f"📌 Monitoring {len(predictions)} active stocks (< ₹500 | Allocation: ₹25,000/stock | Adaptive Trailing SL & Initial SL)")
 
@@ -120,7 +119,10 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
                     push_rs = active_positions[ticker]['trailing_sl_push']
                     steps = int(max(0.0, active_positions[ticker]['high_price'] - active_positions[ticker]['target_price']) / step_rs) if step_rs > 0 else 0
                     new_sl = round(active_positions[ticker]['initial_stop_loss'] + push_rs + steps * step_rs, 2)
-                    active_positions[ticker]['stop_loss_price'] = max(active_positions[ticker]['stop_loss_price'], new_sl)
+                    if datetime.datetime.now(ZoneInfo("Asia/Kolkata")).time() >= datetime.time(10, 0):
+                        active_positions[ticker]['stop_loss_price'] = max(active_positions[ticker]['stop_loss_price'], new_sl)
+
+    loop_start_monotonic = time.monotonic()
 
     while True:
         now_ist = datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
@@ -397,11 +399,11 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
                     'status': 'TARGET_MET' if 'TARGET' in (pos['exit_reason'] or '') else ('STOP_LOSS' if 'STOP_LOSS' in (pos['exit_reason'] or '') else 'OPEN')
                 })
             save_outcomes(date_str, single_outcomes)
-            break
+            return "COMPLETED"
 
         if now_ist.weekday() >= 5:
             print("🏛️ Market is closed today (Weekend). Closing 1-minute monitoring daemon.")
-            break
+            return "WEEKEND"
 
         # Check market close time (15:30 IST)
         if now_ist.hour >= 15 and now_ist.minute >= 30:
@@ -458,7 +460,14 @@ def run_intraday_1m_tracker(date_str: str = None, interval_seconds: int = 60, si
                     'status': 'TARGET_MET' if 'TARGET' in (pos['exit_reason'] or '') else ('STOP_LOSS' if 'STOP_LOSS' in (pos['exit_reason'] or '') else 'CLOSE')
                 })
             save_outcomes(date_str, final_outcomes)
-            break
+            return "COMPLETED"
+
+        # Check stage runtime budget for multi-job GitHub Actions continuation (up to 10h total)
+        if max_minutes is not None and max_minutes > 0:
+            elapsed_mins = (time.monotonic() - loop_start_monotonic) / 60.0
+            if elapsed_mins >= max_minutes:
+                print(f"⏱️ Stage tracking limit reached ({elapsed_mins:.1f}/{max_minutes:.1f} min). Handing off cleanly to continuation stage...")
+                return "HANDOFF"
 
         time.sleep(interval_seconds)
 

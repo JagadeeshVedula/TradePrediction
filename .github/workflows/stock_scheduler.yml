@@ -22,11 +22,16 @@ on:
     types: [telegram-command, morning, analysis, news, evening, monitor, full-cycle, full_cycle, full_pipeline]
 
 jobs:
+  # GitHub-hosted runners cap any single job at 360 minutes (6 hours).
+  # Splitting long sessions across two chained jobs provides a full 10-hour (600-minute) pipeline window.
   run-stock-ai:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    timeout-minutes: 390 # Allow up to 6.5 hours for full market session 1-minute live tracking
+    timeout-minutes: 330 # Stage 1: 5.5 hours (330m); hands off cleanly to Stage 2 for 10h total
+    outputs:
+      mode: ${{ steps.select_mode.outputs.mode }}
+      needs_continuation: ${{ steps.run_pipeline.outputs.needs_continuation }}
 
     steps:
       - name: Checkout Repository
@@ -56,6 +61,7 @@ jobs:
           fi
 
       - name: Execute Stock AI Predictor
+        id: run_pipeline
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
@@ -66,9 +72,10 @@ jobs:
         run: |
           MODE="${{ steps.select_mode.outputs.mode }}"
           echo "🚀 Executing Stock AI in mode: $MODE"
+          echo "needs_continuation=false" >> $GITHUB_OUTPUT
           if [ "$MODE" = "full-cycle" ] || [ "$MODE" = "full_cycle" ] || [ "$MODE" = "full_pipeline" ]; then
-            echo "🔄 Executing Full Pipeline Cycle (Live Analysis -> 1m Intraday Tracking -> Evening P&L)..."
-            python main.py --mode full-cycle --send-telegram
+            echo "🔄 Executing Full Pipeline Cycle (Stage 1 up to 315m + clean Stage 2 continuation up to 10h)..."
+            python main.py --mode full-cycle --send-telegram --max-minutes 315
           elif [ "$MODE" = "morning" ]; then
             python main.py --mode morning --send-telegram
           elif [ "$MODE" = "analysis" ] || [ "$MODE" = "gemini-analysis" ]; then
@@ -78,7 +85,7 @@ jobs:
           elif [ "$MODE" = "evening" ]; then
             python main.py --mode evening
           elif [ "$MODE" = "monitor" ]; then
-            python main.py --mode monitor
+            python main.py --mode monitor --max-minutes 315
           else
             python main.py --mode "$MODE" --send-telegram
           fi
@@ -88,6 +95,71 @@ jobs:
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add market_data.db || true
+          git diff --staged --quiet || (git commit -m "Auto-sync market_data.db [skip ci]" && git push) || echo "No changes or push skipped"
+
+      - name: Upload DB Snapshot for Continuation Stage
+        if: steps.run_pipeline.outputs.needs_continuation == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-data-snapshot-${{ github.run_id }}
+          path: market_data.db
+          if-no-files-found: ignore
+          retention-days: 1
+
+  continue-stock-ai:
+    needs: run-stock-ai
+    if: ${{ !cancelled() && needs.run-stock-ai.outputs.needs_continuation == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 270 # Stage 2: 4.5 hours (270m) => 330m + 270m = 600m (10 hours total)
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Download DB Snapshot from Stage 1
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: market-data-snapshot-${{ github.run_id }}
+          path: .
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Resume Intraday Tracking & Evening Report (up to 10h total)
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          SUPABASE_BUCKET: ${{ secrets.SUPABASE_BUCKET || 'ml-models' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          MODE="${{ needs.run-stock-ai.outputs.mode }}"
+          echo "🔁 Stage 2 continuing '$MODE' session (up to 255m remaining; 10h combined window)..."
+          python main.py --mode monitor --max-minutes 255
+          if [ "$MODE" = "full-cycle" ] || [ "$MODE" = "full_cycle" ] || [ "$MODE" = "full_pipeline" ]; then
+            echo "🌆 Executing Evening P&L Report & ML Retraining..."
+            python main.py --mode evening
+          fi
+
+      - name: Persist SQLite Database Changes
+        if: always()
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin main || true
           git add market_data.db || true
           git diff --staged --quiet || (git commit -m "Auto-sync market_data.db [skip ci]" && git push) || echo "No changes or push skipped"
 

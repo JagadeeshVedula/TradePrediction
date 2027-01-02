@@ -1106,5 +1106,43 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
         self.assertIn("WALK-FORWARD BACKTEST REPORT", md)
         self.assertIn("Net Realized P&L", md)
 
+    def test_10_hour_pipeline_stage_handoff(self):
+        """
+        Verify that when Stage 1 reaches --max-minutes before 15:30 IST,
+        run_full_cycle_mode returns 'HANDOFF', skips premature evening P&L,
+        and writes needs_continuation=true to GITHUB_OUTPUT.
+        """
+        import tempfile, os
+        date_str = "2026-12-09"
+        mock_picks = [
+            {'date': date_str, 'ticker': 'TATASTEEL.NS', 'starting_price': 150.0, 'expected_gain_pct': 2.5, 'confidence_score': 95.0, 'rank': 1, 'quantity': 166, 'invested_amount': 24900.0, 'target_price': 152.0, 'stop_loss': 149.0},
+        ]
+        save_predictions(date_str, mock_picks)
+
+        with tempfile.NamedTemporaryFile(mode="w+", delete=False) as tf:
+            gh_out_path = tf.name
+
+        try:
+            with patch.dict(os.environ, {"GITHUB_OUTPUT": gh_out_path}):
+                with patch('main.run_intraday_1m_tracker', return_value="HANDOFF"):
+                    with patch('main.run_evening_mode') as mock_evening:
+                        with patch('main.get_market_context_summary', return_value={'overall_tone': 'BULLISH'}):
+                            ist = ZoneInfo("Asia/Kolkata")
+                            class FakeDt(datetime.datetime):
+                                @classmethod
+                                def now(cls, tz=None):
+                                    return datetime.datetime(2026, 12, 9, 10, 30, tzinfo=ist)
+                            with patch('datetime.datetime', FakeDt):
+                                res = run_full_cycle_mode(date_str, send_telegram=False, max_minutes=315)
+
+            self.assertEqual(res, "HANDOFF")
+            mock_evening.assert_not_called()
+            with open(gh_out_path, "r", encoding="utf-8") as f:
+                out_content = f.read()
+            self.assertIn("needs_continuation=true", out_content)
+        finally:
+            if os.path.exists(gh_out_path):
+                os.remove(gh_out_path)
+
 if __name__ == '__main__':
     unittest.main()

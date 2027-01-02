@@ -1,5 +1,6 @@
 import argparse
 import datetime
+import os
 import sys
 from zoneinfo import ZoneInfo
 
@@ -49,6 +50,12 @@ def parse_args():
         type=int,
         default=45,
         help="Number of out-of-sample trading days for --mode backtest (default: 45)"
+    )
+    parser.add_argument(
+        "--max-minutes",
+        type=float,
+        default=None,
+        help="Optional max tracking runtime in minutes before cleanly handing off to a continuation stage"
     )
     return parser.parse_args()
 
@@ -194,11 +201,22 @@ def run_evening_mode(date_str: str, send_telegram: bool = True, target_chat_id: 
         send_telegram_message(report, target_chat_id=target_chat_id)
     return report
 
-def run_full_cycle_mode(date_str: str, send_telegram: bool = True, target_chat_id: Optional[str] = None, force: bool = False):
+def _write_github_output(key: str, value: str) -> None:
+    """Write key=value to GITHUB_OUTPUT when executing inside GitHub Actions."""
+    gh_out = os.getenv("GITHUB_OUTPUT")
+    if gh_out:
+        try:
+            with open(gh_out, "a", encoding="utf-8") as f:
+                f.write(f"{key}={value}\n")
+        except Exception as e:
+            print(f"Notice: Could not write GITHUB_OUTPUT ({e}).")
+
+
+def run_full_cycle_mode(date_str: str, send_telegram: bool = True, target_chat_id: Optional[str] = None, force: bool = False, max_minutes: Optional[float] = None):
     """
     Execute complete end-to-end trading pipeline cycle:
     1. Analysis & Prediction at trigger time (Gemini AI + Global & Indian Market Cues) -> Telegram
-    2. 1-Minute Live Intraday Tracker (active during market hours until 15:30 IST)
+    2. 1-Minute Live Intraday Tracker (active during market hours until 15:30 IST or max_minutes handoff)
     3. Evening Post-Market Close P&L Breakdown & Continuous ML Retraining -> Telegram
     """
     from zoneinfo import ZoneInfo
@@ -235,11 +253,17 @@ def run_full_cycle_mode(date_str: str, send_telegram: bool = True, target_chat_i
 
     if is_trading_hours:
         print("⏱️ Phase 2: Live 1-Minute Intraday Monitoring until Market Close (15:30 IST)...")
-        run_intraday_1m_tracker(date_str=date_str)
+        tracker_status = run_intraday_1m_tracker(date_str=date_str, max_minutes=max_minutes)
     else:
         print("ℹ️ Phase 2: Outside market hours. Running single-pass intraday price sync...")
-        run_intraday_1m_tracker(date_str=date_str, single_pass=True)
+        tracker_status = run_intraday_1m_tracker(date_str=date_str, single_pass=True)
 
+    if tracker_status == "HANDOFF":
+        print("🔁 Stage 1 runtime cap reached before market close; handing off remaining monitoring + Evening P&L to continuation stage.")
+        _write_github_output("needs_continuation", "true")
+        return "HANDOFF"
+
+    _write_github_output("needs_continuation", "false")
     # Phase 3: Evening P&L & Retraining
     print("🌆 Phase 3: Generating Evening P&L Report & Retraining ML Model...")
     run_evening_mode(date_str, send_telegram=send_telegram, target_chat_id=target_chat_id)
@@ -277,7 +301,8 @@ def main():
     elif args.mode == "evening":
         run_evening_mode(date_str, send_telegram=True)
     elif args.mode == "monitor":
-        run_intraday_1m_tracker(date_str=date_str)
+        tracker_status = run_intraday_1m_tracker(date_str=date_str, max_minutes=args.max_minutes)
+        _write_github_output("needs_continuation", "true" if tracker_status == "HANDOFF" else "false")
     elif args.mode == "test-telegram":
         print("📲 Testing Telegram Bot connectivity...")
         test_telegram_connection()
@@ -296,7 +321,7 @@ def main():
         print("\n📰 Domestic News Headlines:")
         print(ctx.get("formatted_news_text", ""))
     elif args.mode in ["full-cycle", "full_cycle", "full_pipeline"]:
-        run_full_cycle_mode(date_str, send_telegram=True, force=args.force)
+        run_full_cycle_mode(date_str, send_telegram=True, force=args.force, max_minutes=args.max_minutes)
 
 if __name__ == "__main__":
     main()

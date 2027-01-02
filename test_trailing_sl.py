@@ -391,11 +391,11 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
         it cleanly reports that no morning predictions were found,
         and NEVER mutates date_str to an older date or executes morning prediction.
         """
-        date_str = "2026-12-31"  # Future date with no predictions
+        date_str = "2099-12-31"  # Future date with no predictions
         with patch('main.run_morning_mode') as mock_morning:
             msg = run_evening_mode(date_str, send_telegram=False)
             mock_morning.assert_not_called()
-            self.assertIn("No morning predictions were recorded for 2026-12-31", msg)
+            self.assertIn("No morning predictions were recorded for 2099-12-31", msg)
 
     def test_evening_mode_ai_unconfident_preserves_capital(self):
         """
@@ -1143,6 +1143,234 @@ class TestTrailingStopLossAndPipeline(unittest.TestCase):
         finally:
             if os.path.exists(gh_out_path):
                 os.remove(gh_out_path)
+
+    def test_candlestick_anatomy_psychology_context_and_confirmations(self):
+        """
+        Verify OHLC candle anatomy (Momentum, Reversal, Indecision), buyer/seller control,
+        wait-for-confirmation discipline, support/resistance context, and multi-candle patterns.
+        """
+        from candlestick_analyzer import compute_candle_anatomy, analyze_candlestick_price_action
+        from gemini_analyzer import analyze_and_rank_predictions_with_gemini
+
+        # 1. Anatomy categories
+        marubozu = compute_candle_anatomy(100.0, 105.2, 99.8, 105.0)
+        self.assertEqual(marubozu['category'], "MOMENTUM")
+        self.assertEqual(marubozu['candle_type'], "BULLISH_MOMENTUM")
+        self.assertEqual(marubozu['control'], "BUYERS")
+        self.assertGreater(marubozu['close_position'], 0.90)
+
+        hammer = compute_candle_anatomy(101.0, 101.2, 96.0, 100.8)
+        self.assertEqual(hammer['category'], "REVERSAL")
+        self.assertEqual(hammer['candle_type'], "HAMMER")
+
+        shooting_star = compute_candle_anatomy(100.2, 106.0, 99.8, 100.5)
+        self.assertEqual(shooting_star['category'], "REVERSAL")
+        self.assertEqual(shooting_star['candle_type'], "SHOOTING_STAR")
+
+        doji = compute_candle_anatomy(100.0, 102.0, 98.0, 100.1)
+        self.assertEqual(doji['category'], "INDECISION")
+        self.assertEqual(doji['candle_type'], "DOJI")
+
+        # 2. Unconfirmed single Hammer waits for next candle confirmation
+        dates = pd.bdate_range(end="2026-12-24", periods=8)
+        df_unconf = pd.DataFrame({
+            'Open':  [110.0, 109.0, 108.0, 107.0, 105.0, 104.0, 103.0, 101.0],
+            'High':  [111.0, 110.0, 109.0, 108.0, 106.0, 105.0, 104.0, 101.2],
+            'Low':   [108.0, 107.0, 106.0, 105.0, 103.0, 102.0, 101.0, 96.0],
+            'Close': [109.0, 108.0, 107.0, 106.0, 104.0, 103.0, 102.0, 100.8],
+        }, index=dates)
+        pa_unconf = analyze_candlestick_price_action(df_unconf)
+        self.assertEqual(pa_unconf['candle_pattern'], "UNCONFIRMED_HAMMER")
+        self.assertFalse(pa_unconf['confirmed'])
+        self.assertLess(pa_unconf['score_adjustment'], 0)
+
+        # 3. Confirmed Hammer at Support + Bullish Confirmation Candle + 5m Buyer Control
+        dates_conf = pd.bdate_range(end="2026-12-26", periods=9)
+        df_conf = pd.DataFrame({
+            'Open':  [110.0, 108.0, 106.0, 104.0, 102.0, 100.5, 100.8, 101.0, 101.2],
+            'High':  [111.0, 109.0, 107.0, 105.0, 103.0, 101.5, 102.0, 101.2, 104.8],
+            'Low':   [107.0, 105.0, 103.0, 101.0,  99.0,  98.5,  99.2,  98.6, 101.0],
+            'Close': [108.0, 106.0, 104.0, 102.0, 100.5, 100.8, 101.0, 100.9, 104.6],
+        }, index=dates_conf)
+        ist = ZoneInfo("Asia/Kolkata")
+        m_times = [datetime.datetime(2026, 12, 26, 9, 15 + i, tzinfo=ist) for i in range(10)]
+        df_1m_bull = pd.DataFrame({
+            'Open':  [103.0 + i * 0.15 for i in range(10)],
+            'High':  [103.2 + i * 0.15 for i in range(10)],
+            'Low':   [102.9 + i * 0.15 for i in range(10)],
+            'Close': [103.18 + i * 0.15 for i in range(10)],
+        }, index=m_times)
+        pa_conf = analyze_candlestick_price_action(df_conf, df_intraday_1m=df_1m_bull)
+        self.assertIn("CONFIRMED_HAMMER", pa_conf['candle_pattern'])
+        self.assertTrue(pa_conf['confirmed'])
+        self.assertTrue(pa_conf['at_support'])
+        self.assertGreater(pa_conf['score_adjustment'], 4.0)
+        self.assertIsNotNone(pa_conf['intraday_5m_signal'])
+
+        # 4. Morning Star 3-candle pattern
+        dates_ms = pd.bdate_range(end="2026-12-29", periods=6)
+        df_ms = pd.DataFrame({
+            'Open':  [106.0, 105.0, 104.0, 105.0, 100.2, 100.5],
+            'High':  [107.0, 106.0, 105.0, 105.2, 101.0, 105.0],
+            'Low':   [104.5, 103.5, 102.5,  99.8,  99.5, 100.3],
+            'Close': [105.0, 104.0, 103.0, 100.2, 100.3, 104.8],
+        }, index=dates_ms)
+        pa_ms = analyze_candlestick_price_action(df_ms)
+        self.assertEqual(pa_ms['candle_pattern'], "MORNING_STAR")
+        self.assertTrue(pa_ms['confirmed'])
+        self.assertEqual(pa_ms['price_action_bias'], "BULLISH")
+
+        # 5. Gemini guardrail rejects Bearish rejection candle even if quant raw score is high
+        bear_cand = [{
+            'ticker': 'BEAR.NS', 'sector': 'IT', 'starting_price': 200.0, 'buy_price': 200.0,
+            'day_open': 202.0, 'day_high': 208.0, 'day_low': 198.0, 'entry_time': '10:00',
+            'intraday_gain_pct': 0.5, 'above_vwap': True, 'atr_pct': 1.8,
+            'confidence_score': 92.0, 'quant_confidence': 92.0, 'expected_gain_pct': 2.0,
+            'price_action': {'candle_pattern': 'BEARISH_ENGULFING', 'candle_category': 'MOMENTUM', 'confirmed': True, 'price_action_bias': 'BEARISH'},
+            'features': {'rsi_14': 55.0, 'volume_ratio': 1.4, 'macd_hist': 0.3, 'momentum_1d': 0.5, 'atr_pct': 1.8}
+        }]
+        fake_gemini = '[{"rank": 1, "ticker": "BEAR.NS", "confidence_score": 95.0, "expected_gain_pct": 2.5}]'
+        with patch('gemini_analyzer.is_gemini_configured', return_value=True):
+            with patch('gemini_analyzer.get_gemini_api_key', return_value='test-key-123456'):
+                with patch('gemini_analyzer._call_gemini_api', return_value=fake_gemini):
+                    picks = analyze_and_rank_predictions_with_gemini(bear_cand, {'indian_status': 'GREEN', 'nifty_above_vwap': True})
+        self.assertEqual(picks, [])
+
+    def test_candle_based_order_entry_waits_for_confirmation_and_cancels_if_missing(self):
+        """
+        Verify:
+        1. evaluate_candlestick_entry_signal waits on unconfirmed 5m Hammer/Indecision,
+           and places order at the exact confirming 5m bullish close above Hammer & VWAP.
+        2. evaluate_intraday_trade_1m with wait_for_candle_entry=True executes at the
+           exact confirmed candle price/time and applies trailing SL afterward.
+        3. If no candle confirms before 13:45 IST, order cancels safely with 0 loss.
+        """
+        from candlestick_analyzer import evaluate_candlestick_entry_signal
+        ist = ZoneInfo("Asia/Kolkata")
+        d = "2026-12-10"
+
+        # Build 5-minute intraday candles:
+        # 09:55 (drop), 10:00 (Hammer rejection), 10:05 (Confirmed bullish close > Hammer) -> Entry at 10:05 close
+        bars_confirm = pd.DataFrame({
+            'Open':   [152.0, 150.2, 150.1, 151.6, 153.2, 152.6],
+            'High':   [152.2, 150.4, 151.8, 153.6, 153.4, 152.7],
+            'Low':    [150.0, 148.5, 150.0, 151.6, 152.0, 151.5],
+            'Close':  [150.2, 150.0, 151.5, 153.4, 152.2, 151.8],
+            'Volume': [10000, 12000, 18000, 20000, 15000, 14000],
+        }, index=[
+            datetime.datetime(2026, 12, 10, 9, 55, tzinfo=ist),
+            datetime.datetime(2026, 12, 10, 10, 0, tzinfo=ist),
+            datetime.datetime(2026, 12, 10, 10, 5, tzinfo=ist),
+            datetime.datetime(2026, 12, 10, 10, 10, tzinfo=ist),
+            datetime.datetime(2026, 12, 10, 10, 15, tzinfo=ist),
+            datetime.datetime(2026, 12, 10, 15, 25, tzinfo=ist),
+        ])
+
+        # Up through 10:00 (only drop + unconfirmed Hammer) -> must NOT enter yet
+        sig_wait = evaluate_candlestick_entry_signal(bars_confirm.iloc[:2])
+        self.assertFalse(sig_wait['should_enter'])
+        self.assertIn("WAIT", sig_wait['entry_pattern'])
+
+        # Up through 10:05 (confirmed Hammer reversal above prior candle & VWAP) -> ENTER NOW @ 151.50
+        sig_enter = evaluate_candlestick_entry_signal(bars_confirm.iloc[:3])
+        self.assertTrue(sig_enter['should_enter'])
+        self.assertEqual(sig_enter['entry_price'], 151.5)
+        self.assertEqual(sig_enter['entry_pattern'], "5m_CONFIRMED_HAMMER")
+
+        # Full replay from WAIT_CANDLE waits until 10:05 (@ 151.50), hits target 152.5 (+1) on 10:10, trails SL->151.5/+
+        with patch('data_fetcher.fetch_intraday_1m_data', return_value=bars_confirm):
+            res = evaluate_intraday_trade_1m(
+                ticker="CONF.NS",
+                entry_price=152.0,
+                target_date_str=d,
+                entry_time="WAIT_CANDLE",
+                wait_for_candle_entry=True,
+            )
+        self.assertEqual(res['entry_price'], 151.5)
+        self.assertEqual(res['entry_time'], "10:05")
+        self.assertIn("TARGET_MET", res['exit_reason'])
+        self.assertGreater(res['pnl_per_share'], 0)
+
+        # Bearish/indecision session all day -> safely cancels order with 0 P&L
+        bars_nocand = pd.DataFrame({
+            'Open':   [152.0, 151.0, 150.0, 149.2],
+            'High':   [152.1, 151.2, 150.2, 149.4],
+            'Low':    [150.8, 149.8, 148.9, 148.0],
+            'Close':  [151.0, 150.0, 149.2, 148.2],
+            'Volume': [10000, 10000, 10000, 10000],
+        }, index=[
+            datetime.datetime(2026, 12, 10, 9, 55, tzinfo=ist),
+            datetime.datetime(2026, 12, 10, 10, 5, tzinfo=ist),
+            datetime.datetime(2026, 12, 10, 11, 5, tzinfo=ist),
+            datetime.datetime(2026, 12, 10, 13, 50, tzinfo=ist),
+        ])
+        with patch('data_fetcher.fetch_intraday_1m_data', return_value=bars_nocand):
+            res_cancel = evaluate_intraday_trade_1m(
+                ticker="NOCAND.NS",
+                entry_price=152.0,
+                target_date_str=d,
+                entry_time="WAIT_CANDLE",
+                wait_for_candle_entry=True,
+            )
+        self.assertEqual(res_cancel['exit_reason'], "ORDER_CANCELLED_NO_CONFIRMATION")
+        self.assertEqual(res_cancel['pnl_per_share'], 0.0)
+
+    def test_continuous_1_second_monitoring_realtime_ticks(self):
+        """
+        Verify run_intraday_1m_tracker defaults to continuous 1.0-second monitoring,
+        reacts to live sub-minute tick spikes (target + trailing SL exit), and saves immediately.
+        """
+        import inspect
+        from intraday_tracker import run_intraday_1m_tracker
+
+        sig = inspect.signature(run_intraday_1m_tracker)
+        self.assertEqual(sig.parameters['interval_seconds'].default, 1.0)
+
+        ist = ZoneInfo("Asia/Kolkata")
+        date_str = "2026-12-11"
+        mock_preds = [{
+            'date': date_str, 'ticker': 'LIVE1S.NS', 'rank': 1,
+            'starting_price': 400.0, 'target_price': 404.4, 'stop_loss': 397.2,
+            'expected_gain_pct': 1.5, 'confidence_score': 94.0,
+            'quantity': 62, 'invested_amount': 24800.0, 'entry_time': '10:00'
+        }]
+        base_bar = pd.DataFrame({
+            'Open': [400.0], 'High': [401.0], 'Low': [399.5], 'Close': [400.5]
+        }, index=[datetime.datetime(2026, 12, 11, 10, 5, tzinfo=ist)])
+
+        # Simulate 1-second live price ticks:
+        # Tick 1 (405.0): exceeds target 404.4 -> raises trailing SL above 400.0 (~402.4)
+        # Tick 2 (401.0): pulls back below trailed SL -> immediately triggers profit-locked exit!
+        # Tick 3+: market close (15:31) ends tracker cleanly
+        tick_prices = iter([405.0, 401.0])
+        times_seq = iter([
+            datetime.datetime(2026, 12, 11, 10, 6, 0, tzinfo=ist),
+            datetime.datetime(2026, 12, 11, 10, 6, 1, tzinfo=ist),
+            datetime.datetime(2026, 12, 11, 15, 31, 0, tzinfo=ist),
+        ])
+        last_t = datetime.datetime(2026, 12, 11, 15, 31, 0, tzinfo=ist)
+
+        class FakeDt(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return next(times_seq, last_t)
+
+        saved_payloads = []
+        with patch('intraday_tracker.get_predictions_by_date', return_value=mock_preds):
+            with patch('intraday_tracker.get_outcomes_by_date', return_value=[]):
+                with patch('intraday_tracker.fetch_intraday_1m_data', return_value=base_bar):
+                    with patch('intraday_tracker.fetch_live_tick_price', side_effect=lambda t: next(tick_prices, 401.0)):
+                        with patch('intraday_tracker.save_outcomes', side_effect=lambda d, o: saved_payloads.append(o)):
+                            with patch('intraday_tracker.send_telegram_message'):
+                                with patch('intraday_tracker.datetime.datetime', FakeDt):
+                                    res_status = run_intraday_1m_tracker(date_str=date_str, interval_seconds=0.01)
+
+        self.assertEqual(res_status, "COMPLETED")
+        self.assertGreater(len(saved_payloads), 0)
+        final_o = saved_payloads[-1][0]
+        self.assertIn("TARGET_MET_TRAILING_STOP", final_o['exit_reason'])
+        self.assertGreater(final_o['exit_price'], 400.0)
+        self.assertGreater(final_o['pnl_per_share'], 0.0)
 
 if __name__ == '__main__':
     unittest.main()

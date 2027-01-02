@@ -14,6 +14,8 @@ from config import (
     PROFIT_TARGET_PCT,
     STOP_LOSS_PCT,
     PRE_10AM_DISASTER_STOP_PCT,
+    ENTRY_CUTOFF_TIME_IST,
+    compute_trade_risk_levels,
 )
 
 def compute_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
@@ -243,6 +245,8 @@ def fetch_latest_ticker_features(ticker: str, lookback_days: int = 120) -> Optio
         day_low = None
         intraday_gain_pct = None
         above_vwap = None
+        vwap = None
+        today_1m = pd.DataFrame()
         prelim_close = _to_scalar(df['Close'].iloc[-1])
 
         # Skip fetching 1m bars if stock is well above MAX_STOCK_PRICE (< Rs. 500)
@@ -358,6 +362,22 @@ def fetch_latest_ticker_features(ticker: str, lookback_days: int = 120) -> Optio
         features = {col: _to_scalar(latest_row[col]) for col in FEATURE_COLUMNS}
         avg_turnover_cr = round(_to_scalar(latest_row['avg_turnover_cr']), 2) if 'avg_turnover_cr' in latest_row else None
 
+        from candlestick_analyzer import analyze_candlestick_price_action, evaluate_candlestick_entry_signal
+        price_action = analyze_candlestick_price_action(
+            df,
+            df_intraday_1m=today_1m if not today_1m.empty else None,
+            vwap=vwap,
+        )
+        entry_candle_signal = (
+            evaluate_candlestick_entry_signal(
+                today_1m,
+                support_level=price_action.get('support_level'),
+                resistance_level=price_action.get('resistance_level'),
+            )
+            if not today_1m.empty
+            else None
+        )
+
         if is_trading_hours:
             entry_time = now_ist.strftime('%H:%M')
         elif now_ist.weekday() < 5 and (now_ist.hour < 9 or (now_ist.hour == 9 and now_ist.minute < 15)):
@@ -376,6 +396,8 @@ def fetch_latest_ticker_features(ticker: str, lookback_days: int = 120) -> Optio
             'intraday_gain_pct': intraday_gain_pct,
             'above_vwap': above_vwap,
             'avg_turnover_cr': avg_turnover_cr,
+            'price_action': price_action,
+            'entry_candle_signal': entry_candle_signal,
             'features': features,
             'date': str(latest_row.name.strftime('%Y-%m-%d')) if hasattr(latest_row.name, 'strftime') else today_str
         }
@@ -513,10 +535,17 @@ def evaluate_intraday_trade_1m(
     trailing_sl_push: float = TRAILING_SL_PUSH_INR,
     trailing_sl_step: float = TRAILING_SL_STEP_INR,
     entry_time: Optional[str] = None,
-    pre_10am_disaster_sl_rupees: Optional[float] = None
+    pre_10am_disaster_sl_rupees: Optional[float] = None,
+    wait_for_candle_entry: bool = False,
+    support_level: Optional[float] = None,
+    resistance_level: Optional[float] = None,
+    use_adaptive_levels_on_trigger: bool = False
 ) -> Dict[str, Any]:
     """
     Evaluate intraday price action minute-by-minute against hardened strategy rules:
+    - Optional Candlestick Entry Mode (`wait_for_candle_entry=True` or `entry_time='WAIT_CANDLE'`):
+      Waits for confirmed 5-minute bullish candlestick entry before placing buy order, then
+      re-anchors Target, Stop Loss, and Trailing SL from the exact confirmed entry price & time.
     - Before 10:00 AM IST:
       * Early exit if price reaches pre_10am_target_rupees (EARLY_TARGET_MET).
       * Catastrophic opening-crash protection via pre-10am disaster stop loss (-1.5% / >=1.5x SL).
@@ -582,6 +611,73 @@ def evaluate_intraday_trade_1m(
     full_day_open = round(_to_scalar(day_bars['Open'].iloc[0]), 2) if (not day_bars.empty and 'Open' in day_bars.columns) else entry_price
     full_day_high = round(float(day_bars['High'].max()), 2) if not day_bars.empty else entry_price
     full_day_low = round(float(day_bars['Low'].min()), 2) if not day_bars.empty else entry_price
+
+    needs_candle_wait = wait_for_candle_entry or (
+        isinstance(entry_time, str) and entry_time.strip().upper().startswith("WAIT")
+    )
+    confirmed_entry_time = entry_time
+    confirmed_entry_pattern = None
+
+    if needs_candle_wait and not day_bars.empty:
+        from candlestick_analyzer import evaluate_candlestick_entry_signal
+        triggered_idx = None
+        for i in range(len(day_bars)):
+            ts_i = day_bars.index[i]
+            t_str_i = ts_i.strftime("%H:%M") if hasattr(ts_i, "strftime") else "09:15"
+            if t_str_i > ENTRY_CUTOFF_TIME_IST:
+                break
+            is_5m_close = (
+                i == len(day_bars) - 1
+                or (day_bars.index[i + 1].minute // 5 != ts_i.minute // 5)
+                or (day_bars.index[i + 1].hour != ts_i.hour)
+            )
+            if not is_5m_close:
+                continue
+            sig = evaluate_candlestick_entry_signal(
+                day_bars.iloc[:i + 1],
+                support_level=support_level,
+                resistance_level=resistance_level,
+            )
+            if sig.get("should_enter"):
+                entry_price = float(sig["entry_price"])
+                confirmed_entry_time = sig.get("entry_time") or t_str_i
+                confirmed_entry_pattern = sig.get("entry_pattern")
+                if use_adaptive_levels_on_trigger:
+                    rl = compute_trade_risk_levels(entry_price)
+                    target_rupees = rl["target_rupees"]
+                    stop_loss_rupees = rl["stop_loss_rupees"]
+                    pre_10am_target_rupees = rl["pre_10am_target_rupees"]
+                    trailing_sl_push = rl["trailing_sl_push"]
+                    trailing_sl_step = rl["trailing_sl_step"]
+                    disaster_sl_rs = rl["pre_10am_disaster_sl_rupees"]
+                target_price = round(entry_price + target_rupees, 2)
+                early_target_price = round(entry_price + pre_10am_target_rupees, 2)
+                initial_stop_loss = round(entry_price - stop_loss_rupees, 2)
+                pre10am_disaster_sl = round(entry_price - disaster_sl_rs, 2)
+                current_stop_loss = initial_stop_loss
+                triggered_idx = i
+                break
+
+        if triggered_idx is None:
+            close_p = round(_to_scalar(day_bars.iloc[-1]['Close']), 2)
+            return {
+                'ticker': ticker,
+                'entry_price': entry_price,
+                'open_price': full_day_open,
+                'exit_price': entry_price,
+                'high_price': full_day_high,
+                'low_price': full_day_low,
+                'close_price': close_p,
+                'exit_reason': "ORDER_CANCELLED_NO_CONFIRMATION",
+                'exit_time': ENTRY_CUTOFF_TIME_IST,
+                'entry_time': "WAIT_CANDLE",
+                'entry_pattern': None,
+                'pnl_per_share': 0.0,
+            }
+
+        matching_bars = day_bars.iloc[triggered_idx + 1:]
+        if matching_bars.empty:
+            matching_bars = day_bars.iloc[triggered_idx:triggered_idx + 1]
 
     if matching_bars.empty:
         # Only fallback to daily actuals if date is in the past or today's market has closed (>= 15:30 IST)
@@ -763,6 +859,8 @@ def evaluate_intraday_trade_1m(
         'close_price': round(_to_scalar(day_bars.iloc[-1]['Close']), 2) if not day_bars.empty else round(_to_scalar(matching_bars.iloc[-1]['Close']), 2),
         'exit_reason': exit_reason,
         'exit_time': exit_time,
+        'entry_time': confirmed_entry_time,
+        'entry_pattern': confirmed_entry_pattern,
         'pnl_per_share': pnl_per_share
     }
 

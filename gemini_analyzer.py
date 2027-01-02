@@ -150,6 +150,7 @@ def analyze_and_rank_predictions_with_gemini(
         buy_p = c.get("buy_price", c["starting_price"])
         atr_pct = c.get("atr_pct") or c.get("features", {}).get("atr_pct", 1.5)
         risk_lvl = compute_trade_risk_levels(buy_p, atr_pct=atr_pct)
+        pa = c.get("price_action") or {}
         candidate_summary.append({
             "ticker": c["ticker"],
             "sector": c.get("sector", ""),
@@ -163,6 +164,17 @@ def analyze_and_rank_predictions_with_gemini(
             "atr_pct": round(atr_pct, 2),
             "avg_turnover_cr": c.get("avg_turnover_cr"),
             "quant_confidence": c.get("quant_confidence", c.get("confidence_score")),
+            "candle_pattern": pa.get("candle_pattern"),
+            "candle_category": pa.get("candle_category"),
+            "buyer_seller_control": pa.get("control"),
+            "close_position_pct": round(float(pa.get("close_position", 0.5)) * 100, 1) if pa else None,
+            "pattern_confirmed": pa.get("confirmed"),
+            "near_support": pa.get("at_support"),
+            "near_resistance": pa.get("at_resistance"),
+            "support_level": pa.get("support_level"),
+            "resistance_level": pa.get("resistance_level"),
+            "intraday_5m_signal": pa.get("intraday_5m_signal"),
+            "price_action_summary": c.get("price_action_summary"),
             "target_rs": risk_lvl["target_rupees"],
             "stop_loss_rs": risk_lvl["stop_loss_rupees"],
             "expected_gain_pct": c.get("expected_gain_pct", 2.0),
@@ -204,8 +216,12 @@ Indian Market Status: {ind_status} ({ind_avg:+.2f}%) | Nifty 50 Intraday VWAP: {
 ### INSTRUCTIONS:
 1. Synthesize Global & Indian Cues: If Indian Markets (Nifty/Sensex) are RED or choppy, apply capital-preservation discipline and score below 90% unless a stock shows clear relative strength above VWAP.
 2. Eliminate Overextended & High-Noise Risks: Avoid stocks already up > +1.5% intraday (top chasing), overbought RSI (>72), or wild volatility (`atr_pct` > 3.2%) where stop-loss whipsaws are likely.
-3. Select up to TOP {TOP_N_PREDICTIONS} Highest-Confidence Winners: Pick the strongest stocks under ₹500 with clean technical alignment (RSI 45-64, volume support, positive MACD, above VWAP) + favorable macro/news tailwind.
-4. Assign an Objective AI Confidence Score (0.0% to 100.0%):
+3. Candlestick Psychology & Confirmation Discipline (CRITICAL):
+   - Evaluate candle **Control & Behavior**: Prefer **Momentum** candles closing near their High (`close_position_pct >= 70%`, Buyers in control) or multi-candle **Confirmed Reversals** (`MORNING_STAR`, `BULLISH_ENGULFING`, `CONFIRMED_HAMMER_AT_SUPPORT`).
+   - **Wait for Confirmation**: Never recommend a trade on an unconfirmed single reversal candle (`UNCONFIRMED_HAMMER`) or an **Indecision** candle (`DOJI` / `SPINNING_TOP`, `pattern_confirmed: false`). Score unconfirmed setups < 90%.
+   - **Context Matters**: Trust reversals formed at key `support_level` (`near_support: true`); reject `SHOOTING_STAR`, `BEARISH_ENGULFING`, `EVENING_STAR`, or rejection stalls near `resistance_level` without a confirmed breakout.
+4. Select up to TOP {TOP_N_PREDICTIONS} Highest-Confidence Winners: Pick the strongest stocks under ₹500 with clean technical alignment (RSI 45-64, volume support, positive MACD, above VWAP, confirmed bullish price action) + favorable macro/news tailwind.
+5. Assign an Objective AI Confidence Score (0.0% to 100.0%):
    - Assign >= {MIN_AI_CONFIDENCE_THRESHOLD:.0f}% (e.g. 90.0% - 98.5%) when technicals & VWAP align cleanly, intraday setup is favorable, and stop-loss whipsaw risk is controlled. Any stock scoring >= 90.0% will be traded.
    - If Indian markets are RED/weak, breadth is poor, or setups look extended/choppy, assign below {MIN_AI_CONFIDENCE_THRESHOLD:.0f}% (e.g. 70.0% - 88.5%) so capital is preserved.
 5. Provide a crisp, high-impact `signal_reasons` for each (15-20 words max highlighting catalyst, news link, and technical momentum).
@@ -268,6 +284,16 @@ Return ONLY a valid JSON array of up to {TOP_N_PREDICTIONS} objects in this stru
             if market_context.get("nifty_above_vwap") is False and market_context.get("indian_status") == "RED":
                 conf = min(conf, 88.5)
 
+            # Enforce candlestick psychology & multi-candle confirmation discipline
+            pa = base_cand.get("price_action") or {}
+            if pa:
+                if pa.get("price_action_bias") == "BEARISH":
+                    conf = min(conf, 85.0)
+                elif pa.get("candle_pattern") == "UNCONFIRMED_HAMMER" or (
+                    pa.get("candle_category") == "INDECISION" and not pa.get("confirmed")
+                ):
+                    conf = min(conf, 88.5)
+
             reasons = item.get("signal_reasons") or base_cand.get("signal_reasons", "Strong Bullish Catalyst")
             catalyst = item.get("catalyst", "")
             if catalyst and catalyst not in reasons:
@@ -288,6 +314,8 @@ Return ONLY a valid JSON array of up to {TOP_N_PREDICTIONS} objects in this stru
                 "ticker": ticker,
                 "sector": base_cand.get("sector", ""),
                 "atr_pct": cand_atr,
+                "price_action": base_cand.get("price_action"),
+                "price_action_summary": base_cand.get("price_action_summary"),
                 "starting_price": start_p,
                 "buy_price": start_p,
                 "day_open": base_cand.get("day_open", start_p),

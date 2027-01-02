@@ -10,7 +10,7 @@ import joblib
 import pandas as pd
 import numpy as np
 
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Optional, Tuple
 from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import mean_absolute_error
@@ -184,10 +184,12 @@ class TechStockPredictor:
         expected_gain: float,
         intraday_gain: float = None,
         above_vwap: bool = None,
-        recent_sl_count: int = 0
+        recent_sl_count: int = 0,
+        price_action: Optional[Dict[str, Any]] = None
     ) -> float:
         """
         Deterministic, volatility-aware & anti-chase quantitative confidence score (45.0 - 98.5).
+        Includes candlestick anatomy, buyer/seller control, S/R context, and confirmation adjustments.
         Shared identically by live screening and walk-forward historical backtesting.
         """
         rsi = features.get('rsi_14', 50)
@@ -236,6 +238,9 @@ class TechStockPredictor:
 
         if recent_sl_count >= 2:
             conf -= 3.0
+
+        if price_action:
+            conf += float(price_action.get('score_adjustment', 0.0))
 
         return round(min(98.5, max(45.0, conf)), 1)
 
@@ -305,6 +310,7 @@ class TechStockPredictor:
             atr_pct = features.get('atr_pct', 1.5)
             intraday_gain = data.get('intraday_gain_pct')
             above_vwap = data.get('above_vwap')
+            price_action = data.get('price_action')
 
             confidence = self.score_technical_confluence(
                 features=features,
@@ -312,6 +318,7 @@ class TechStockPredictor:
                 intraday_gain=intraday_gain,
                 above_vwap=above_vwap,
                 recent_sl_count=recent_sl_counts.get(ticker, 0),
+                price_action=price_action,
             )
             target_gain_pct = round(max(expected_gain, DEFAULT_GAIN_TARGET_PCT), 2)
 
@@ -328,12 +335,41 @@ class TechStockPredictor:
             if intraday_gain is not None:
                 vwap_note = "Above VWAP" if above_vwap else "Below VWAP"
                 sig_reason = f"Live Intraday {intraday_gain:+.2f}% ({vwap_note}), {sig_reason}"
+            if price_action and price_action.get('candle_pattern'):
+                sig_reason = f"{price_action['candle_pattern']} ({price_action.get('control', 'BUYERS')} Control) | {sig_reason}"
+
+            entry_candle_sig = data.get('entry_candle_signal')
+            order_status = "EXECUTED"
+            ideal_entry_price = starting_price
+            if entry_candle_sig is not None:
+                if entry_candle_sig.get('should_enter') and entry_candle_sig.get('entry_price'):
+                    starting_price = round(float(entry_candle_sig['entry_price']), 2)
+                    entry_time = entry_candle_sig.get('entry_time') or entry_time
+                    order_status = "EXECUTED"
+                    ideal_entry_price = starting_price
+                    risk_levels = compute_trade_risk_levels(starting_price, atr_pct=atr_pct)
+                    target_price = round(starting_price + risk_levels['target_rupees'], 2)
+                    stop_loss = round(starting_price - risk_levels['stop_loss_rupees'], 2)
+                    quantity = max(1, int(INVESTMENT_PER_STOCK / starting_price))
+                    invested_amount = round(quantity * starting_price, 2)
+                    sig_reason = f"{entry_candle_sig.get('entry_pattern')} @ ₹{starting_price:.2f} | {sig_reason}"
+                else:
+                    entry_time = "WAIT_CANDLE"
+                    order_status = "PENDING_CANDLE_CONFIRMATION"
+                    ideal_entry_price = entry_candle_sig.get('ideal_entry_price') or starting_price
+                    sig_reason = f"WAIT ENTRY (~₹{ideal_entry_price:.2f}: {entry_candle_sig.get('entry_pattern')}) | {sig_reason}"
+            elif entry_time == "09:15" and price_action is not None:
+                entry_time = "WAIT_CANDLE"
+                order_status = "PENDING_CANDLE_CONFIRMATION"
+                sig_reason = f"WAIT 5m OPEN CONFIRMATION | {sig_reason}"
 
             results.append({
                 'ticker': ticker,
                 'sector': get_ticker_sector(ticker),
                 'starting_price': starting_price,
                 'buy_price': starting_price,
+                'ideal_entry_price': ideal_entry_price,
+                'order_status': order_status,
                 'day_open': day_open,
                 'day_high': day_high,
                 'day_low': day_low,
@@ -342,6 +378,8 @@ class TechStockPredictor:
                 'above_vwap': above_vwap,
                 'atr_pct': round(float(atr_pct), 2),
                 'avg_turnover_cr': avg_turnover_cr,
+                'price_action': price_action,
+                'price_action_summary': price_action.get('summary') if price_action else None,
                 'expected_gain_pct': target_gain_pct,
                 'target_price': target_price,
                 'stop_loss': stop_loss,
@@ -451,7 +489,7 @@ class TechStockPredictor:
 
         valid_existing = {
             o['ticker']: o for o in existing_outcomes
-            if o.get('exit_reason') and o.get('exit_reason') not in ['OPEN', 'MARKET_NOT_OPEN_YET', 'SESSION_PENDING']
+            if o.get('exit_reason') and o.get('exit_reason') not in ['OPEN', 'MARKET_NOT_OPEN_YET', 'SESSION_PENDING', 'WAITING_CANDLE_ENTRY']
         }
 
         outcomes = []
@@ -459,6 +497,8 @@ class TechStockPredictor:
         for p in predictions:
             ticker = p['ticker']
             entry_price = p['starting_price']
+            raw_entry_time = str(p.get('entry_time') or '').strip()
+            wait_candle = raw_entry_time.upper().startswith("WAIT")
             quantity = p.get('quantity')
             if not quantity:
                 quantity = max(1, int(INVESTMENT_PER_STOCK / entry_price))
@@ -472,8 +512,8 @@ class TechStockPredictor:
                     existing_trade['exit_price'] = ex_exit_p
                     existing_trade['pnl_per_share'] = round(ex_exit_p - entry_price, 2)
 
-            # Replay 1m bars from entry_time onwards using exact per-stock risk levels (no divergence on <= Rs 125)
-            entry_time = extract_entry_time_from_prediction(p, date_str)
+            # Replay 1m bars from entry_time onwards using exact per-stock risk levels
+            entry_time = "WAIT_CANDLE" if wait_candle else extract_entry_time_from_prediction(p, date_str)
             risk_levels = compute_trade_risk_levels(entry_price, atr_pct=p.get('atr_pct'))
             p_target_rs = round(float(p.get('target_price') or (entry_price + risk_levels['target_rupees'])) - entry_price, 2)
             p_sl_rs = round(entry_price - float(p.get('stop_loss') or (entry_price - risk_levels['stop_loss_rupees'])), 2)
@@ -494,7 +534,9 @@ class TechStockPredictor:
                 trailing_sl_push=p_push_rs,
                 trailing_sl_step=p_step_rs,
                 entry_time=entry_time,
-                pre_10am_disaster_sl_rupees=risk_levels['pre_10am_disaster_sl_rupees']
+                pre_10am_disaster_sl_rupees=risk_levels['pre_10am_disaster_sl_rupees'],
+                wait_for_candle_entry=wait_candle,
+                use_adaptive_levels_on_trigger=wait_candle,
             )
 
             # Determine final exit: prioritize verified trailing profit over an erroneous MARKET_CLOSE loss
@@ -517,14 +559,29 @@ class TechStockPredictor:
             else:
                 trade = sim_trade
 
+            # If order triggered dynamically at confirmed candle price, sync entry_price/qty cleanly
+            if wait_candle and 'CANCELLED' not in trade.get('exit_reason', '') and trade.get('entry_price'):
+                entry_price = round(float(trade['entry_price']), 2)
+                quantity = max(1, int(INVESTMENT_PER_STOCK / entry_price))
+                invested_amount = round(quantity * entry_price, 2)
+                p['starting_price'] = entry_price
+                if trade.get('entry_time'):
+                    p['entry_time'] = trade['entry_time']
+
             exit_price = trade['exit_price']
             pnl_per_share = trade['pnl_per_share']
-            total_pnl = round(quantity * pnl_per_share, 2)
-            charges = estimate_trade_charges(entry_price, exit_price, quantity)
-            net_pnl = round(total_pnl - charges, 2)
-            pnl_pct = round((total_pnl / invested_amount) * 100, 2) if invested_amount > 0 else 0.0
-
-            status = "TARGET_MET" if "TARGET" in trade['exit_reason'] else ("STOP_LOSS" if "STOP_LOSS" in trade['exit_reason'] else ("GAIN" if pnl_per_share > 0 else "FALL"))
+            if 'CANCELLED' in trade.get('exit_reason', ''):
+                total_pnl = 0.0
+                charges = 0.0
+                net_pnl = 0.0
+                pnl_pct = 0.0
+                status = "CANCELLED"
+            else:
+                total_pnl = round(quantity * pnl_per_share, 2)
+                charges = estimate_trade_charges(entry_price, exit_price, quantity)
+                net_pnl = round(total_pnl - charges, 2)
+                pnl_pct = round((total_pnl / invested_amount) * 100, 2) if invested_amount > 0 else 0.0
+                status = "TARGET_MET" if "TARGET" in trade['exit_reason'] else ("STOP_LOSS" if "STOP_LOSS" in trade['exit_reason'] else ("GAIN" if pnl_per_share > 0 else "FALL"))
 
             def _valid_num(val):
                 try:
@@ -579,9 +636,10 @@ class TechStockPredictor:
         if outcomes:
             save_outcomes(date_str, outcomes)
 
-        # Evaluate performance metrics
-        wins = sum(1 for o in outcomes if o['pnl_per_share'] > 0)
-        total = len(outcomes)
+        # Evaluate performance metrics (exclude unexecuted cancelled orders from win rate denominator)
+        executed_outcomes = [o for o in outcomes if o.get('status') != 'CANCELLED']
+        wins = sum(1 for o in executed_outcomes if o['pnl_per_share'] > 0)
+        total = len(executed_outcomes)
         win_rate = (wins / total * 100) if total > 0 else 0.0
 
 

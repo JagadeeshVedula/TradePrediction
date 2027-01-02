@@ -304,6 +304,62 @@ def get_predictions_by_date(date_str: str) -> List[Dict[str, Any]]:
         rows = cursor.fetchall()
         return [dict(row) for row in rows]
 
+
+def update_prediction_executed_entry(
+    date_str: str,
+    ticker: str,
+    entry_price: float,
+    entry_time: str,
+    target_price: float,
+    stop_loss: float,
+    quantity: int,
+    invested_amount: float,
+    signal_reasons: Optional[str] = None,
+) -> None:
+    """Update stored prediction row with actual candle-confirmed buy price, time, and bracket levels."""
+    sb = get_supabase_client()
+    if sb:
+        try:
+            payload: Dict[str, Any] = {
+                'starting_price': float(entry_price),
+                'target_price': float(target_price),
+                'stop_loss': float(stop_loss),
+                'quantity': int(quantity),
+                'invested_amount': float(invested_amount),
+                'entry_time': str(entry_time),
+            }
+            if signal_reasons:
+                payload['signal_reasons'] = signal_reasons
+            sb.table("predictions").update(payload).eq("date", date_str).eq("ticker", ticker).execute()
+            return
+        except Exception as e:
+            print(f"Notice: Supabase prediction entry update failed ({e}). Falling back to SQLite.")
+
+    init_db()
+    with get_sqlite_connection() as conn:
+        cursor = conn.cursor()
+        if signal_reasons:
+            cursor.execute('''
+                UPDATE predictions
+                SET starting_price = ?, target_price = ?, stop_loss = ?, quantity = ?, invested_amount = ?, entry_time = ?, signal_reasons = ?
+                WHERE date = ? AND ticker = ?
+            ''', (
+                float(entry_price), float(target_price), float(stop_loss),
+                int(quantity), float(invested_amount), str(entry_time), signal_reasons,
+                date_str, ticker
+            ))
+        else:
+            cursor.execute('''
+                UPDATE predictions
+                SET starting_price = ?, target_price = ?, stop_loss = ?, quantity = ?, invested_amount = ?, entry_time = ?
+                WHERE date = ? AND ticker = ?
+            ''', (
+                float(entry_price), float(target_price), float(stop_loss),
+                int(quantity), float(invested_amount), str(entry_time),
+                date_str, ticker
+            ))
+        conn.commit()
+
 def get_latest_predictions() -> List[Dict[str, Any]]:
     """Retrieve the most recent predictions recorded in database."""
     sb = get_supabase_client()
@@ -432,6 +488,62 @@ def get_outcomes_by_date(date_str: str) -> List[Dict[str, Any]]:
         rows = cursor.fetchall()
         return [dict(row) for row in rows]
 
+
+def update_prediction_executed_entry(
+    date_str: str,
+    ticker: str,
+    entry_price: float,
+    entry_time: str,
+    target_price: float,
+    stop_loss: float,
+    quantity: int,
+    invested_amount: float,
+    signal_reasons: Optional[str] = None,
+) -> None:
+    """Update stored prediction row with actual candle-confirmed buy price, time, and bracket levels."""
+    sb = get_supabase_client()
+    if sb:
+        try:
+            payload: Dict[str, Any] = {
+                'starting_price': float(entry_price),
+                'target_price': float(target_price),
+                'stop_loss': float(stop_loss),
+                'quantity': int(quantity),
+                'invested_amount': float(invested_amount),
+                'entry_time': str(entry_time),
+            }
+            if signal_reasons:
+                payload['signal_reasons'] = signal_reasons
+            sb.table("predictions").update(payload).eq("date", date_str).eq("ticker", ticker).execute()
+            return
+        except Exception as e:
+            print(f"Notice: Supabase prediction entry update failed ({e}). Falling back to SQLite.")
+
+    init_db()
+    with get_sqlite_connection() as conn:
+        cursor = conn.cursor()
+        if signal_reasons:
+            cursor.execute('''
+                UPDATE predictions
+                SET starting_price = ?, target_price = ?, stop_loss = ?, quantity = ?, invested_amount = ?, entry_time = ?, signal_reasons = ?
+                WHERE date = ? AND ticker = ?
+            ''', (
+                float(entry_price), float(target_price), float(stop_loss),
+                int(quantity), float(invested_amount), str(entry_time), signal_reasons,
+                date_str, ticker
+            ))
+        else:
+            cursor.execute('''
+                UPDATE predictions
+                SET starting_price = ?, target_price = ?, stop_loss = ?, quantity = ?, invested_amount = ?, entry_time = ?
+                WHERE date = ? AND ticker = ?
+            ''', (
+                float(entry_price), float(target_price), float(stop_loss),
+                int(quantity), float(invested_amount), str(entry_time),
+                date_str, ticker
+            ))
+        conn.commit()
+
 def log_retraining(date_str: str, samples_count: int, mae: float, win_rate_pct: float, notes: str = "") -> None:
     """Log retraining metrics into audit table."""
     sb = get_supabase_client()
@@ -494,3 +606,59 @@ def get_all_matched_records() -> List[Dict[str, Any]]:
         ''')
         rows = cursor.fetchall()
         return [dict(row) for row in rows]
+
+
+def update_prediction_executed_entry(
+    date_str: str,
+    ticker: str,
+    entry_price: float,
+    entry_time: str,
+    target_price: float,
+    stop_loss: float,
+    quantity: int,
+    invested_amount: float,
+    signal_reasons: Optional[str] = None,
+) -> None:
+    """Update stored prediction row with actual candle-confirmed buy price, time, and bracket levels."""
+    sb = get_supabase_client()
+    if sb:
+        try:
+            payload: Dict[str, Any] = {
+                'starting_price': float(entry_price),
+                'target_price': float(target_price),
+                'stop_loss': float(stop_loss),
+                'quantity': int(quantity),
+                'invested_amount': float(invested_amount),
+                'entry_time': str(entry_time),
+            }
+            if signal_reasons:
+                payload['signal_reasons'] = signal_reasons
+            sb.table("predictions").update(payload).eq("date", date_str).eq("ticker", ticker).execute()
+            return
+        except Exception as e:
+            print(f"Notice: Supabase prediction entry update failed ({e}). Falling back to SQLite.")
+
+    init_db()
+    with get_sqlite_connection() as conn:
+        cursor = conn.cursor()
+        if signal_reasons:
+            cursor.execute('''
+                UPDATE predictions
+                SET starting_price = ?, target_price = ?, stop_loss = ?, quantity = ?, invested_amount = ?, entry_time = ?, signal_reasons = ?
+                WHERE date = ? AND ticker = ?
+            ''', (
+                float(entry_price), float(target_price), float(stop_loss),
+                int(quantity), float(invested_amount), str(entry_time), signal_reasons,
+                date_str, ticker
+            ))
+        else:
+            cursor.execute('''
+                UPDATE predictions
+                SET starting_price = ?, target_price = ?, stop_loss = ?, quantity = ?, invested_amount = ?, entry_time = ?
+                WHERE date = ? AND ticker = ?
+            ''', (
+                float(entry_price), float(target_price), float(stop_loss),
+                int(quantity), float(invested_amount), str(entry_time),
+                date_str, ticker
+            ))
+        conn.commit()

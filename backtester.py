@@ -30,6 +30,7 @@ from data_fetcher import (
     normalize_ticker,
     _to_scalar,
 )
+from candlestick_analyzer import analyze_candlestick_price_action
 from ml_model import TechStockPredictor
 
 
@@ -246,11 +247,13 @@ def run_walk_forward_backtest(
 
             features = {col: _to_scalar(feat_row[col]) for col in FEATURE_COLUMNS}
             exp_gain = float(ticker_pred_map[ticker].loc[prev_date]) if (ticker in ticker_pred_map and prev_date in ticker_pred_map[ticker].index) else 0.0
+            price_action = analyze_candlestick_price_action(df.loc[:prev_date].tail(25))
 
             conf = TechStockPredictor.score_technical_confluence(
                 features=features,
                 expected_gain=exp_gain,
                 recent_sl_count=recent_sl_counts.get(ticker, 0),
+                price_action=price_action,
             )
 
             # Macro opening headwind check (zero lookahead: only uses Nifty gap at Open)

@@ -57,6 +57,12 @@ def parse_args():
         default=None,
         help="Optional max tracking runtime in minutes before cleanly handing off to a continuation stage"
     )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=1.0,
+        help="Live intraday monitoring interval in seconds (default: 1.0 second continuous)"
+    )
     return parser.parse_args()
 
 def run_train_initial():
@@ -252,7 +258,7 @@ def run_full_cycle_mode(date_str: str, send_telegram: bool = True, target_chat_i
     )
 
     if is_trading_hours:
-        print("⏱️ Phase 2: Live 1-Minute Intraday Monitoring until Market Close (15:30 IST)...")
+        print("⏱️ Phase 2: Live Continuous 1-Second Intraday Monitoring until Market Close (15:30 IST)...")
         tracker_status = run_intraday_1m_tracker(date_str=date_str, max_minutes=max_minutes)
     else:
         print("ℹ️ Phase 2: Outside market hours. Running single-pass intraday price sync...")
@@ -301,7 +307,7 @@ def main():
     elif args.mode == "evening":
         run_evening_mode(date_str, send_telegram=True)
     elif args.mode == "monitor":
-        tracker_status = run_intraday_1m_tracker(date_str=date_str, max_minutes=args.max_minutes)
+        tracker_status = run_intraday_1m_tracker(date_str=date_str, interval_seconds=args.interval, max_minutes=args.max_minutes)
         _write_github_output("needs_continuation", "true" if tracker_status == "HANDOFF" else "false")
     elif args.mode == "test-telegram":
         print("📲 Testing Telegram Bot connectivity...")

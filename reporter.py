@@ -66,23 +66,31 @@ def generate_morning_report_markdown(date_str: str, predictions: List[Dict[str, 
         
         conf_badge = f"{conf:.1f}% 🔥" if conf >= 85 else f"{conf:.1f}%"
         entry_time = item.get('entry_time', '')
-        buy_label = f"Purchased Price (@ {entry_time} IST)" if entry_time else "Purchased Price"
+        is_wait_candle = str(entry_time).strip().upper().startswith("WAIT")
+        buy_label = f"Purchased Price (@ {entry_time} IST)" if (entry_time and not is_wait_candle) else "Purchased Price"
 
         lines.append(f"*{rank}. {ticker}* 📈")
         lines.append(f"  • *Starting Price (Open):* {curr}{day_open:.2f}")
-        lines.append(f"  • *{buy_label}:* {curr}{buy_p:.2f} (< ₹500)")
+        if is_wait_candle:
+            trig_p = float(item.get('ideal_entry_price') or buy_p)
+            lines.append(f"  • *Order Status:* ⏳ *WAITING FOR BEST CANDLE ENTRY* (Watch ~{curr}{trig_p:.2f} | < ₹500)")
+        else:
+            lines.append(f"  • *{buy_label}:* {curr}{buy_p:.2f} (< ₹500)")
         lines.append(f"  • *Day High Price:* {curr}{day_high:.2f} | *Day Lowest Price:* {curr}{day_low:.2f}")
         lines.append(f"  • *Shares Quantity:* {qty} shares")
         lines.append(f"  • *Capital Invested:* {curr}{inv_amt:,.2f}")
         lines.append(f"  • *Target Price:* {curr}{target_p:.2f} (+₹{target_diff:.2f} ➔ Trailing SL locks profit)")
         lines.append(f"  • *Initial Stop Loss:* {curr}{stop_l:.2f} (-₹{sl_diff:.2f})")
         lines.append(f"  • *AI Confidence:* {conf_badge}")
+        pa_summary = item.get('price_action_summary')
+        if pa_summary:
+            lines.append(f"  • *Price Action & Context:* _{pa_summary}_")
         lines.append(f"  • *Key Signals:* _{reasons}_")
         lines.append("")
 
     lines.append("───────────────────────────")
     lines.append(f"💰 *TOTAL PORTFOLIO ALLOCATION:* {curr}{total_allocated:,.2f}")
-    lines.append("⏱️ *1-Minute Tracker:* Continuous live price check every 60 seconds")
+    lines.append("⏱️ *Continuous Live Tracker:* Monitoring every 1 second for entry confirmation & trailing SL")
     lines.append("🔔 *Evening Report:* Detailed profit/loss breakdown per share will be generated after close!")
     
     return "\n".join(lines)
@@ -145,16 +153,20 @@ def generate_evening_report_markdown(date_str: str, summary: Dict[str, Any]) -> 
             else:
                 pnl_share = round(exit_p - buy_p, 2)
 
-            stock_pnl = round(qty * pnl_share, 2)
-            charges = float(actual.get('charges') or estimate_trade_charges(buy_p, exit_p, qty))
+            is_cancelled = "CANCELLED" in exit_reason or "WAITING_CANDLE_ENTRY" in exit_reason
+            stock_pnl = 0.0 if is_cancelled else round(qty * pnl_share, 2)
+            charges = 0.0 if is_cancelled else float(actual.get('charges') or estimate_trade_charges(buy_p, exit_p, qty))
             net_stock_pnl = round(stock_pnl - charges, 2)
-            pnl_pct = round((stock_pnl / inv_amt) * 100, 2) if inv_amt > 0 else 0.0
+            pnl_pct = 0.0 if is_cancelled else (round((stock_pnl / inv_amt) * 100, 2) if inv_amt > 0 else 0.0)
 
-            total_invested_portfolio += inv_amt
-            total_pnl_portfolio += stock_pnl
-            total_charges_portfolio += charges
+            if not is_cancelled:
+                total_invested_portfolio += inv_amt
+                total_pnl_portfolio += stock_pnl
+                total_charges_portfolio += charges
 
-            if "EARLY_TARGET" in exit_reason:
+            if is_cancelled:
+                status_badge = "🛡️ *ORDER SKIPPED (NO CANDLE CONFIRMATION — ₹0.00)*"
+            elif "EARLY_TARGET" in exit_reason:
                 status_badge = f"🚀 *PRE-10AM EARLY TARGET HIT (+₹{pnl_share:.2f})*"
                 targets_met_count += 1
             elif "TARGET" in exit_reason:
